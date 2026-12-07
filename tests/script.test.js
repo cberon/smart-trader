@@ -31,8 +31,12 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         findTradeDescriptionInput,
         fillTradeDescription,
         createCopyNoteButton,
+        fetchWeav3rPricelist,
+        loadPreferredPricelist,
+        fillPreferredTraderCard,
         selectedItems,
-        weav3rResults
+        weav3rResults,
+        preferredPricelists
     };
 `;
 
@@ -683,6 +687,103 @@ test('preferred comparisons use Weav3r prices and highest loaded offer without f
     assert.match(card.children[3].textContent, /lookup failed: Network error/);
     assert.match(card.children[4].textContent, /offers not loaded/);
     assert.equal(deck.children[3].children[0].children[1].children[0].href, 'https://www.torn.com/trade.php#step=start&userID=456');
+});
+
+test('Weav3r pricelist keeps the highest positive buy price per item and skips sets', async () => {
+    const { api, context } = createHarness();
+    const urls = [];
+    context.GM_xmlhttpRequest = (options) => {
+        urls.push(options.url);
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify([
+                { itemId: 200, name: 'Opium', buyPrice: 23332 },
+                { itemId: 200, name: 'Opium', buyPrice: 23000 },
+                { itemId: -5, name: 'Plushie set', buyPrice: 500000 },
+                { itemId: 206, name: 'Xanax', buyPrice: 0 },
+                { itemId: 'abc', buyPrice: 10 }
+            ])
+        });
+    };
+
+    const prices = await api.fetchWeav3rPricelist(2438756);
+
+    assert.deepEqual(urls, ['https://weav3r.dev/api/pricelist/2438756']);
+    assert.equal(prices.size, 1);
+    assert.equal(prices.get(200), 23332);
+});
+
+test('Weav3r pricelist rejects invalid trader IDs and non-list responses', async () => {
+    const { api, context } = createHarness();
+    let requestCount = 0;
+    context.GM_xmlhttpRequest = (options) => {
+        requestCount += 1;
+        options.onload({ status: 200, responseText: JSON.stringify({ traders: [] }) });
+    };
+
+    await assert.rejects(api.fetchWeav3rPricelist(0), /Invalid trader ID/);
+    assert.equal(requestCount, 0);
+    await assert.rejects(api.fetchWeav3rPricelist(123), /not a list/);
+    assert.equal(requestCount, 1);
+});
+
+test('loading a preferred pricelist sends one request and stores success or error', async () => {
+    const { api, context } = createHarness();
+    let requestCount = 0;
+    let respond = (options) => options.onload({ status: 200, responseText: JSON.stringify([{ itemId: 200, buyPrice: 100 }]) });
+    context.GM_xmlhttpRequest = (options) => {
+        requestCount += 1;
+        respond(options);
+    };
+    const button = makeElement();
+
+    await api.loadPreferredPricelist(123, button);
+
+    assert.equal(requestCount, 1);
+    assert.equal(button.disabled, false);
+    assert.equal(api.preferredPricelists.get(123).status, 'success');
+    assert.equal(api.preferredPricelists.get(123).prices.get(200), 100);
+
+    respond = (options) => options.onload({ status: 500, responseText: '' });
+    await api.loadPreferredPricelist(123, button);
+    assert.equal(requestCount, 2);
+    assert.equal(api.preferredPricelists.get(123).status, 'error');
+
+    button.disabled = true;
+    await api.loadPreferredPricelist(123, button);
+    assert.equal(requestCount, 2);
+});
+
+test('preferred card falls back to the loaded pricelist when the item lookup omits the trader', () => {
+    const { api } = createHarness();
+    const items = [
+        { id: 200, name: 'Opium', sellQty: 2 },
+        { id: 201, name: 'Other', sellQty: 1 }
+    ];
+    api.weav3rResults.set(200, { status: 'success', traders: [{ player_id: 999, player_name: 'Best', price: 24000 }] });
+    api.weav3rResults.set(201, { status: 'success', traders: [] });
+    api.preferredPricelists.set(2438756, { status: 'success', prices: new Map([[200, 23332]]), timestamp: 1 });
+    const card = makeElement();
+
+    api.fillPreferredTraderCard(card, 2438756, items, { 200: { bestObservedPrice: 24000 } });
+
+    const actions = card.children[0].children[1].children;
+    assert.equal(actions[0].textContent, 'Copy Note');
+    assert.match(actions.find((child) => child.href).href, /userID=2438756/);
+    assert.equal(actions[actions.length - 1].textContent, 'Reload pricelist');
+    assert.match(card.children[1].textContent, /\$23,332 each \(Weav3r pricelist\); -\$668 each/);
+    assert.match(card.children[2].textContent, /including the trader's pricelist/);
+});
+
+test('preferred card shows a pricelist price without a delta when no other offer is loaded', () => {
+    const { api } = createHarness();
+    api.preferredPricelists.set(123, { status: 'success', prices: new Map([[200, 500]]), timestamp: 1 });
+    const card = makeElement();
+
+    api.fillPreferredTraderCard(card, 123, [{ id: 200, name: 'Opium', sellQty: 1 }], {});
+
+    assert.match(card.children[1].textContent, /\$500 each \(Weav3r pricelist\); no other loaded offer to compare\./);
+    assert.doesNotMatch(card.children[1].textContent, /NaN|Infinity/);
 });
 
 test('preferred comparison benchmark includes offers from the same trader on both providers', async () => {

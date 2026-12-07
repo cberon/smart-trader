@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn City - Smart Trader
 // @namespace    https://torn.com/
-// @version      5.9.0
+// @version      5.10.0
 // @description  Compare manually loaded marketplace offers and prepare item trade recommendations on Torn.
 // @author       MegaDongMan
 // @license      MIT
@@ -50,6 +50,7 @@
 
     const selectedItems = new Map();
     const weav3rResults = new Map();
+    const preferredPricelists = new Map();
     const traderTornStatusCache = new Map();
     const marketplaceRequestsInFlight = new Set();
     const activeTornStatusRequests = new Set();
@@ -263,7 +264,7 @@
         if (message) reportStatus(message);
     }
 
-    function httpGet(url, provider, timeoutMs = REQUEST_TIMEOUT_MS, activeRequests = null) {
+    function httpGet(url, provider, timeoutMs = REQUEST_TIMEOUT_MS, activeRequests = null, { allowArray = false } = {}) {
         if (typeof GM_xmlhttpRequest !== 'function') {
             return Promise.reject(new Error(`${provider} requests are unavailable in this userscript manager.`));
         }
@@ -300,7 +301,7 @@
 
                         try {
                             const data = JSON.parse(response.responseText);
-                            if (!isRecord(data)) {
+                            if (!isRecord(data) && !(allowArray && Array.isArray(data))) {
                                 throw new Error('Expected a JSON object.');
                             }
                             resolve(data);
@@ -424,6 +425,27 @@
             if (!normalized) throw new Error('Weav3r returned an invalid trader record.');
             return normalized;
         });
+    }
+
+    async function fetchWeav3rPricelist(traderId) {
+        if (!toPositiveId(traderId)) throw new Error('Invalid trader ID for Weav3r pricelist lookup.');
+
+        const url = `https://weav3r.dev/api/pricelist/${traderId}`;
+        const response = await httpGet(url, 'Weav3r', REQUEST_TIMEOUT_MS, null, { allowArray: true });
+        if (!Array.isArray(response)) {
+            throw new Error('Weav3r pricelist response was not a list.');
+        }
+
+        const prices = new Map();
+        response.forEach((entry) => {
+            if (!isRecord(entry)) throw new Error('Weav3r returned an invalid pricelist entry.');
+            // Negative item IDs are item sets, which cannot be matched to inventory items.
+            const itemId = toPositiveId(entry.itemId);
+            const price = Number(entry.buyPrice);
+            if (!itemId || !Number.isFinite(price) || price <= 0) return;
+            prices.set(itemId, Math.max(price, prices.get(itemId) ?? 0));
+        });
+        return prices;
     }
 
     async function fetchAllTornExchangeListings(teApiKey) {
@@ -1101,14 +1123,14 @@
                     <caption style="text-align:left; color:#ddd; font-weight:bold; padding:4px 0;">API key and data disclosure</caption>
                     <tbody>
                         <tr><th scope="row" style="width:115px; text-align:left; vertical-align:top; padding:3px;">Data Storage</th><td style="padding:3px; overflow-wrap:anywhere;">Keys and settings are stored locally until changed or cleared; marketplace listings are held in page memory.</td></tr>
-                        <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Data Sharing</th><td style="padding:3px; overflow-wrap:anywhere;">Service owners: Torn API receives the Public key and trader IDs; Weav3r receives one item ID per lookup; TornExchange receives its key for the manual bulk lookup.</td></tr>
+                        <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Data Sharing</th><td style="padding:3px; overflow-wrap:anywhere;">Service owners: Torn API receives the Public key and trader IDs; Weav3r receives one item ID per item lookup, or one preferred trader ID per pricelist lookup; TornExchange receives its key for the manual bulk lookup.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Purpose of Use</th><td style="padding:3px; overflow-wrap:anywhere;">Other: verify trader travel status, compare offers, and help prepare a player-initiated trade.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Key Storage &amp; Sharing</th><td style="padding:3px; overflow-wrap:anywhere;">Keys are stored locally and sent in request URLs only to the service that uses each key; they are not shared with other users.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Key Access Level</th><td style="padding:3px; overflow-wrap:anywhere;">Torn API: Public access with profile selection. TornExchange: use the minimum access required by the provider.</td></tr>
                     </tbody>
                 </table>
                 <p style="font-size:10px; color:#aaa; line-height:1.4;">
-                    Marketplace lookups are user-triggered: one item ID goes to Weav3r per lookup, and TornExchange receives its key only when you click the load button. Review the
+                    Marketplace lookups are user-triggered: one item ID goes to Weav3r per item lookup, one preferred trader ID per Load pricelist click, and TornExchange receives its key only when you click the load button. Review the
                     <a href="https://weav3r.dev/terms" target="_blank" rel="noopener noreferrer">Weav3r terms</a> and
                     <a href="https://tornexchange.com/tos" target="_blank" rel="noopener noreferrer">TornExchange terms</a>
                     before using either provider. External marketplace integrations have not been approved by Torn staff.
@@ -1712,57 +1734,137 @@
         preferredTraderIds.forEach((traderId) => {
             const card = document.createElement('div');
             card.className = 'tc-st-trade-card';
-            const offers = items.map((item) => {
-                const result = weav3rResults.get(item.id);
-                const trader =
-                    result?.status === 'success'
-                        ? result.traders
-                              .filter((entry) => getTraderId(entry) === traderId)
-                              .reduce((best, entry) => (!best || entry.price > best.price ? entry : best), null)
-                        : null;
-                return { item, result, trader };
-            });
-            const knownTrader = offers.find((offer) => offer.trader)?.trader;
-            const title = document.createElement('div');
-            title.style.cssText =
-                'display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; overflow-wrap:anywhere;';
-            const name = document.createElement('strong');
-            name.style.cssText = 'flex:1 1 140px; min-width:0; overflow-wrap:anywhere;';
-            name.textContent = knownTrader ? `${getTraderName(knownTrader)} [${traderId}]` : `Trader #${traderId}`;
-            const tradeNote = buildTradeNote(
-                offers
-                    .filter((offer) => offer.trader)
-                    .map((offer) => ({ quantity: offer.item.sellQty, name: offer.item.name, unitPrice: offer.trader.price }))
-            );
-            const titleActions = document.createElement('div');
-            titleActions.style.cssText = 'display:flex; flex-wrap:wrap; gap:6px;';
-            if (tradeNote) titleActions.appendChild(createCopyNoteButton(tradeNote));
-            titleActions.appendChild(createTradeLink(traderId, tradeNote));
-            title.append(name, titleActions);
-            card.appendChild(title);
-
-            offers.forEach(({ item, result, trader }) => {
-                const row = document.createElement('p');
-                row.style.cssText = 'margin:6px 0; overflow-wrap:anywhere;';
-                if (!result) {
-                    row.textContent = `${item.name}: Weav3r offers not loaded. Use Load Weav3r on this item first.`;
-                } else if (result.status === 'error') {
-                    row.textContent = `${item.name}: Weav3r lookup failed: ${result.error}`;
-                } else if (!trader) {
-                    row.textContent = `${item.name}: No Weav3r offer found.`;
-                } else {
-                    const bestPrice = traderMap[item.id].bestObservedPrice;
-                    const difference = trader.price - bestPrice;
-                    const percentage = (difference / bestPrice) * 100;
-                    const sign = difference < 0 ? '-' : '+';
-                    row.textContent =
-                        `${formatNum(item.sellQty)}x ${item.name}: ${formatMoney(trader.price)} each; ` +
-                        `${sign}${formatMoney(Math.abs(difference))} each (${sign}${formatMoney(Math.abs(difference * item.sellQty))} total, ` +
-                        `${percentage.toFixed(1)}%) vs best loaded offer ${formatMoney(bestPrice)}.`;
-                }
-                card.appendChild(row);
-            });
+            fillPreferredTraderCard(card, traderId, items, traderMap);
             cardsDeck.appendChild(card);
+        });
+    }
+
+    function findKnownTraderName(traderId) {
+        for (const result of weav3rResults.values()) {
+            if (result?.status !== 'success') continue;
+            const trader = result.traders.find((entry) => getTraderId(entry) === traderId);
+            if (trader) return getTraderName(trader);
+        }
+        return '';
+    }
+
+    function getPreferredOffers(traderId, items) {
+        const pricelist = preferredPricelists.get(traderId);
+        return items.map((item) => {
+            const result = weav3rResults.get(item.id);
+            const listingTrader =
+                result?.status === 'success'
+                    ? result.traders
+                          .filter((entry) => getTraderId(entry) === traderId)
+                          .reduce((best, entry) => (!best || entry.price > best.price ? entry : best), null)
+                    : null;
+            if (listingTrader) return { item, result, price: listingTrader.price, source: 'listing' };
+            const pricelistPrice = pricelist?.status === 'success' ? pricelist.prices.get(item.id) : undefined;
+            if (pricelistPrice) return { item, result, price: pricelistPrice, source: 'pricelist' };
+            return { item, result, price: 0, source: '' };
+        });
+    }
+
+    function describePreferredOffer(item, price, source, bestPrice) {
+        const sourceLabel = source === 'pricelist' ? ' (Weav3r pricelist)' : '';
+        const prefix = `${formatNum(item.sellQty)}x ${item.name}: ${formatMoney(price)} each${sourceLabel}`;
+        if (!(bestPrice > 0)) return `${prefix}; no other loaded offer to compare.`;
+        const difference = price - bestPrice;
+        const percentage = (difference / bestPrice) * 100;
+        const sign = difference < 0 ? '-' : '+';
+        return (
+            `${prefix}; ` +
+            `${sign}${formatMoney(Math.abs(difference))} each (${sign}${formatMoney(Math.abs(difference * item.sellQty))} total, ` +
+            `${percentage.toFixed(1)}%) vs best loaded offer ${formatMoney(bestPrice)}.`
+        );
+    }
+
+    function createPricelistButton(traderId, onLoaded) {
+        const pricelist = preferredPricelists.get(traderId);
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'tc-st-btn';
+        button.style.cssText = 'padding:4px 8px; font-size:11px;';
+        button.textContent = pricelist?.status === 'success' ? 'Reload pricelist' : 'Load pricelist';
+        button.title = `Load trader ${traderId}'s full Weav3r pricelist (one request to weav3r.dev).`;
+        button.addEventListener('click', () => {
+            loadPreferredPricelist(traderId, button).then(onLoaded);
+        });
+        return button;
+    }
+
+    async function loadPreferredPricelist(traderId, button) {
+        if (button?.disabled) return;
+        const requestId = `weav3r-pricelist:${traderId}`;
+        if (marketplaceRequestsInFlight.has(requestId)) return;
+        marketplaceRequestsInFlight.add(requestId);
+        if (button) {
+            button.disabled = true;
+            button.textContent = 'Loading...';
+        }
+        reportStatus(`Loading Weav3r pricelist for trader ${traderId}...`);
+        try {
+            const prices = await fetchWeav3rPricelist(traderId);
+            preferredPricelists.set(traderId, { status: 'success', prices, timestamp: Date.now() });
+            reportStatus(`Loaded ${prices.size} Weav3r pricelist entries for trader ${traderId}.`);
+        } catch (error) {
+            const message = error instanceof Error ? error.message : 'Unknown error';
+            preferredPricelists.set(traderId, { status: 'error', error: message });
+            console.warn(`[Smart Trader] Weav3r pricelist lookup failed: ${message}`);
+            reportStatus(`Weav3r pricelist lookup failed for trader ${traderId}.`);
+        } finally {
+            marketplaceRequestsInFlight.delete(requestId);
+            if (button) button.disabled = false;
+        }
+    }
+
+    function fillPreferredTraderCard(card, traderId, items, traderMap) {
+        card.replaceChildren();
+        const offers = getPreferredOffers(traderId, items);
+        const knownName = findKnownTraderName(traderId);
+        const title = document.createElement('div');
+        title.style.cssText =
+            'display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; overflow-wrap:anywhere;';
+        const name = document.createElement('strong');
+        name.style.cssText = 'flex:1 1 140px; min-width:0; overflow-wrap:anywhere;';
+        name.textContent = knownName ? `${knownName} [${traderId}]` : `Trader #${traderId}`;
+        const tradeNote = buildTradeNote(
+            offers
+                .filter((offer) => offer.price > 0)
+                .map((offer) => ({ quantity: offer.item.sellQty, name: offer.item.name, unitPrice: offer.price }))
+        );
+        const titleActions = document.createElement('div');
+        titleActions.style.cssText = 'display:flex; flex-wrap:wrap; gap:6px;';
+        if (tradeNote) titleActions.appendChild(createCopyNoteButton(tradeNote));
+        titleActions.appendChild(createTradeLink(traderId, tradeNote));
+        titleActions.appendChild(createPricelistButton(traderId, () => fillPreferredTraderCard(card, traderId, items, traderMap)));
+        title.append(name, titleActions);
+        card.appendChild(title);
+
+        const pricelist = preferredPricelists.get(traderId);
+        if (pricelist?.status === 'error') {
+            const pricelistError = document.createElement('p');
+            pricelistError.style.cssText = 'margin:6px 0; overflow-wrap:anywhere; color:#e57373;';
+            pricelistError.textContent = `Weav3r pricelist lookup failed: ${pricelist.error}`;
+            card.appendChild(pricelistError);
+        }
+
+        const pricelistLoaded = pricelist?.status === 'success';
+        offers.forEach(({ item, result, price, source }) => {
+            const row = document.createElement('p');
+            row.style.cssText = 'margin:6px 0; overflow-wrap:anywhere;';
+            if (price > 0) {
+                row.textContent = describePreferredOffer(item, price, source, traderMap[item.id]?.bestObservedPrice ?? 0);
+            } else if (pricelistLoaded) {
+                row.textContent = `${item.name}: No Weav3r offer found, including the trader's pricelist.`;
+            } else if (!result) {
+                row.textContent = `${item.name}: Weav3r offers not loaded. Use Load Weav3r on this item or Load pricelist.`;
+            } else if (result.status === 'error') {
+                row.textContent = `${item.name}: Weav3r lookup failed: ${result.error}`;
+            } else {
+                row.textContent = `${item.name}: No Weav3r offer found. Try Load pricelist; item lookups can omit traders.`;
+            }
+            card.appendChild(row);
         });
     }
 

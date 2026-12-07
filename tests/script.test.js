@@ -22,6 +22,7 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         saveConfig,
         validatePreferredTraderIds,
         getItemTraders,
+        getRowItemName,
         renderPreferredTraders,
         runBuyerAnalysis,
         selectedItems,
@@ -42,6 +43,9 @@ function createHarness(storageEntries = {}, elements = {}) {
                 style: {},
                 children: [],
                 addEventListener() {},
+                setAttribute(name, value) {
+                    this[name] = String(value);
+                },
                 append(...children) {
                     this.children.push(...children);
                 },
@@ -109,6 +113,21 @@ function makeElement() {
         }
     };
 }
+
+test('row item name prefers the specific name element over the outer wrapper', () => {
+    const { api } = createHarness();
+    const createRow = (textBySelector) => ({
+        querySelector: (selector) => (selector in textBySelector ? { textContent: textBySelector[selector] } : null)
+    });
+
+    const wrappedRow = createRow({ '.name-wrap': 'Xanax x5 $830,000', '.name': '  Xanax\n  Pack  ' });
+    assert.equal(api.getRowItemName(wrappedRow, 206), 'Xanax Pack');
+
+    const emptyNameRow = createRow({ '.name': '   ', '.desc': 'Feathery Hotel Coupon' });
+    assert.equal(api.getRowItemName(emptyNameRow, 367), 'Feathery Hotel Coupon');
+
+    assert.equal(api.getRowItemName(createRow({}), 42), 'Item #42');
+});
 
 test('activity filter treats missing and future timestamps as unknown', () => {
     const { api } = createHarness();
@@ -249,14 +268,11 @@ test('HTTP errors do not expose credentials embedded in request URLs', async () 
         options.onload({ status: 500, responseText: secret });
     };
 
-    await assert.rejects(
-        api.httpGet(`https://example.test/data?key=${secret}`, 'Provider'),
-        (error) => {
-            assert.match(error.message, /HTTP 500/);
-            assert.equal(error.message.includes(secret), false);
-            return true;
-        }
-    );
+    await assert.rejects(api.httpGet(`https://example.test/data?key=${secret}`, 'Provider'), (error) => {
+        assert.match(error.message, /HTTP 500/);
+        assert.equal(error.message.includes(secret), false);
+        return true;
+    });
 });
 
 test('a Weav3r item lookup sends one request and distinguishes an empty result', async () => {
@@ -290,13 +306,15 @@ test('Weav3r lookup normalizes trader identifiers, prices, and ratings', async (
         options.onload({
             status: 200,
             responseText: JSON.stringify({
-                traders: [{
-                    user_id: '123',
-                    name: '  Trader  ',
-                    price: '1250',
-                    rating: { upvotes: '20', downvotes: '2', total: '22' },
-                    last_action: '1700000000'
-                }]
+                traders: [
+                    {
+                        user_id: '123',
+                        name: '  Trader  ',
+                        price: '1250',
+                        rating: { upvotes: '20', downvotes: '2', total: '22' },
+                        last_action: '1700000000'
+                    }
+                ]
             })
         });
     };
@@ -317,7 +335,9 @@ test('Weav3r lookup normalizes trader identifiers, prices, and ratings', async (
 test('Weav3r rejects invalid item IDs without starting a request', async () => {
     const { api, context } = createHarness();
     let requestCount = 0;
-    context.GM_xmlhttpRequest = () => { requestCount += 1; };
+    context.GM_xmlhttpRequest = () => {
+        requestCount += 1;
+    };
 
     for (const itemId of [0, -1, 1.5, 'invalid']) {
         await assert.rejects(api.fetchWeav3rTraders(itemId), /Invalid item ID/);
@@ -411,8 +431,13 @@ test('Weav3r recommendations apply reputation, price, and activity filters befor
         [{ id: 42, name: 'Test item', sellQty: 3 }],
         { 42: { traders } },
         {
-            activeOnly: true, apiKey: '1234567890abcdef', lastActionMinutes: 120,
-            minProfitPct: 95, minUpvotes: 10, minRatingPct: 90, consolidationBoost: 0
+            activeOnly: true,
+            apiKey: '1234567890abcdef',
+            lastActionMinutes: 120,
+            minProfitPct: 95,
+            minUpvotes: 10,
+            minRatingPct: 90,
+            consolidationBoost: 0
         }
     );
 
@@ -443,8 +468,12 @@ test('Weav3r recommendations consolidate eligible items using the configured bon
         43: { traders: [trader(1, 99), trader(2, 105)] }
     };
     const config = {
-        activeOnly: false, lastActionMinutes: 120, minProfitPct: 90,
-        minUpvotes: 10, minRatingPct: 90, consolidationBoost: 10
+        activeOnly: false,
+        lastActionMinutes: 120,
+        minProfitPct: 90,
+        minUpvotes: 10,
+        minRatingPct: 90,
+        consolidationBoost: 10
     };
 
     const result = await api.groupTradesAsync(items, traderMap, config);
@@ -462,14 +491,17 @@ test('Weav3r recommendations consolidate eligible items using the configured bon
 test('a loaded Weav3r offer produces a trade recommendation without another marketplace request', async () => {
     const cardsDeck = makeElement();
     const analysisStatus = makeElement();
-    const { api, context } = createHarness({
-        tc_smart_trader_tc_active_only: 'false'
-    }, {
-        'tc-st-btn-run': makeElement(),
-        'tc-st-results-container': makeElement(),
-        'tc-st-results-status': analysisStatus,
-        'tc-st-cards-deck': cardsDeck
-    });
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_active_only: 'false'
+        },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': analysisStatus,
+            'tc-st-cards-deck': cardsDeck
+        }
+    );
     const lookupButton = makeElement();
     const lookupStatus = makeElement();
     api.selectedItems.set(42, { id: 42, name: 'Test item', sellQty: 3 });
@@ -479,12 +511,14 @@ test('a loaded Weav3r offer produces a trade recommendation without another mark
         options.onload({
             status: 200,
             responseText: JSON.stringify({
-                traders: [{
-                    player_id: 123,
-                    player_name: 'Trader',
-                    price: 100,
-                    rating: { upvotes: 20, downvotes: 0, total: 20 }
-                }]
+                traders: [
+                    {
+                        player_id: 123,
+                        player_name: 'Trader',
+                        price: 100,
+                        rating: { upvotes: 20, downvotes: 0, total: 20 }
+                    }
+                ]
             })
         });
     };
@@ -503,13 +537,16 @@ test('a loaded Weav3r offer produces a trade recommendation without another mark
 test('TornExchange bulk loading is a separate single-request action', async () => {
     const button = makeElement();
     const status = makeElement();
-    const { api, context } = createHarness({
-        tc_smart_trader_tc_te_enabled: 'true',
-        tc_smart_trader_tc_te_api_key: JSON.stringify('te-secret')
-    }, {
-        'tc-st-btn-te-load': button,
-        'tc-st-te-status': status
-    });
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_te_enabled: 'true',
+            tc_smart_trader_tc_te_api_key: JSON.stringify('te-secret')
+        },
+        {
+            'tc-st-btn-te-load': button,
+            'tc-st-te-status': status
+        }
+    );
     let requestCount = 0;
     context.GM_xmlhttpRequest = (options) => {
         requestCount += 1;
@@ -532,12 +569,15 @@ test('buyer analysis does not fetch marketplace data when none has been loaded',
     const resultsBox = makeElement();
     const status = makeElement();
     const cardsDeck = makeElement();
-    const { api, context } = createHarness({}, {
-        'tc-st-btn-run': runButton,
-        'tc-st-results-container': resultsBox,
-        'tc-st-results-status': status,
-        'tc-st-cards-deck': cardsDeck
-    });
+    const { api, context } = createHarness(
+        {},
+        {
+            'tc-st-btn-run': runButton,
+            'tc-st-results-container': resultsBox,
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': cardsDeck
+        }
+    );
     let requestCount = 0;
     context.GM_xmlhttpRequest = () => {
         requestCount += 1;
@@ -574,7 +614,9 @@ test('preferred comparisons use Weav3r prices and highest loaded offer without f
         { id: 45, name: 'Item D', sellQty: 1 }
     ];
     let requestCount = 0;
-    context.GM_xmlhttpRequest = () => { requestCount += 1; };
+    context.GM_xmlhttpRequest = () => {
+        requestCount += 1;
+    };
     api.weav3rResults.set(42, {
         status: 'success',
         traders: [
@@ -601,24 +643,28 @@ test('preferred comparisons use Weav3r prices and highest loaded offer without f
 });
 
 test('preferred comparison benchmark includes offers from the same trader on both providers', async () => {
-    const { api, context } = createHarness({
-        tc_smart_trader_tc_te_enabled: 'true',
-        tc_smart_trader_tc_te_api_key: JSON.stringify('te-key')
-    }, {
-        'tc-st-btn-te-load': makeElement(),
-        'tc-st-te-status': makeElement()
-    });
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_te_enabled: 'true',
+            tc_smart_trader_tc_te_api_key: JSON.stringify('te-key')
+        },
+        {
+            'tc-st-btn-te-load': makeElement(),
+            'tc-st-te-status': makeElement()
+        }
+    );
     api.weav3rResults.set(42, {
         status: 'success',
         traders: [{ player_id: 123, player_name: 'Trader', price: 90 }]
     });
-    context.GM_xmlhttpRequest = (options) => options.onload({
-        status: 200,
-        responseText: JSON.stringify({
-            status: 'success',
-            data: { 42: { traders: [{ trader_id: 123, trader: 'Trader', price: 110, vote_score: 10 }] } }
-        })
-    });
+    context.GM_xmlhttpRequest = (options) =>
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify({
+                status: 'success',
+                data: { 42: { traders: [{ trader_id: 123, trader: 'Trader', price: 110, vote_score: 10 }] } }
+            })
+        });
     await api.loadTornExchangeListingsFromButton();
     const itemData = api.getItemTraders(42, { teEnabled: true, teApiKey: 'te-key' });
     assert.equal(itemData.traders.length, 1);
@@ -627,27 +673,34 @@ test('preferred comparison benchmark includes offers from the same trader on bot
 
 test('analysis shows preferred offers even when no traders pass the filters', async () => {
     const cardsDeck = makeElement();
-    const { api, context } = createHarness({
-        tc_smart_trader_tc_preferred_trader_ids: JSON.stringify([123]),
-        tc_smart_trader_tc_active_only: 'false'
-    }, {
-        'tc-st-btn-run': makeElement(),
-        'tc-st-results-container': makeElement(),
-        'tc-st-results-status': makeElement(),
-        'tc-st-cards-deck': cardsDeck
-    });
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_preferred_trader_ids: JSON.stringify([123]),
+            tc_smart_trader_tc_active_only: 'false'
+        },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': makeElement(),
+            'tc-st-cards-deck': cardsDeck
+        }
+    );
     api.selectedItems.set(42, { id: 42, name: 'Test item', sellQty: 2 });
     api.weav3rResults.set(42, {
         status: 'success',
-        traders: [{
-            player_id: 123,
-            player_name: 'Preferred',
-            price: 90,
-            rating: { upvotes: 0, downvotes: 0, total: 0 }
-        }]
+        traders: [
+            {
+                player_id: 123,
+                player_name: 'Preferred',
+                price: 90,
+                rating: { upvotes: 0, downvotes: 0, total: 0 }
+            }
+        ]
     });
     let requestCount = 0;
-    context.GM_xmlhttpRequest = () => { requestCount += 1; };
+    context.GM_xmlhttpRequest = () => {
+        requestCount += 1;
+    };
 
     await api.runBuyerAnalysis();
 
@@ -659,14 +712,17 @@ test('analysis shows preferred offers even when no traders pass the filters', as
 
 test('analysis shows preferred links and missing-data status when no listings are loaded', async () => {
     const cardsDeck = makeElement();
-    const { api } = createHarness({
-        tc_smart_trader_tc_preferred_trader_ids: JSON.stringify([123])
-    }, {
-        'tc-st-btn-run': makeElement(),
-        'tc-st-results-container': makeElement(),
-        'tc-st-results-status': makeElement(),
-        'tc-st-cards-deck': cardsDeck
-    });
+    const { api } = createHarness(
+        {
+            tc_smart_trader_tc_preferred_trader_ids: JSON.stringify([123])
+        },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': makeElement(),
+            'tc-st-cards-deck': cardsDeck
+        }
+    );
     api.selectedItems.set(42, { id: 42, name: 'Test item', sellQty: 1 });
 
     await api.runBuyerAnalysis();

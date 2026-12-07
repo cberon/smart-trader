@@ -72,11 +72,23 @@ The script does not fetch or parse Torn profile HTML. Each Weav3r lookup is a se
 
 ## Development and verification
 
-The repository has no external test dependencies. Check JavaScript syntax and run the focused Node tests with:
+The tests have no external dependencies. Check JavaScript syntax and run the focused Node tests with:
 
 ```powershell
 node --check src\smart-trader.user.js
 node --test tests\script.test.js
 ```
+
+ESLint and Prettier are development-only dependencies; the shipped userscript does not use them. Install them once, then lint and check formatting:
+
+```powershell
+npm install
+npm run lint
+npm run format:check
+```
+
+Run `npm run format` to apply Prettier formatting. `npm test` runs the same Node test suite.
+
+The `ci` GitHub Actions workflow in `.github/workflows/ci.yml` runs on pushes to `main` and on pull requests. It runs these checks in order: lint, format check, syntax check, and tests.
 
 Then test manually on the Torn inventory page with a userscript manager. Verify inventory selection and quantity controls, settings persistence in Tampermonkey and Torn PDA, one-item Weav3r lookups, the separate TornExchange load, request failures versus valid no-match results, and layout at 360px width. Inspect browser console diagnostics without exposing API keys. Do not commit real API keys to the repository.

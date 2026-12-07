@@ -1,0 +1,7 @@
+node_modules/
+.copilot-tracking/
+.agents/
+package-lock.json
+*.md
+.vscode/
+skills-lock.json

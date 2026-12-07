@@ -16,7 +16,7 @@
 // @grant        GM_addStyle
 // @run-at       document-idle
 // ==/UserScript==
- 
+
 (function () {
     'use strict';
 
@@ -34,7 +34,7 @@
         teEnabled: false,
         preferredTraderIds: []
     };
- 
+
     const STORAGE_PREFIX = 'tc_smart_trader_';
     const TORN_STATUS_CACHE_TTL_MS = 60 * 1000;
     const TORN_REQUEST_WINDOW_MS = 60 * 1000;
@@ -67,14 +67,14 @@
                     if (value !== undefined) return value;
                 }
             }
-        } catch (error) {
+        } catch {
             console.warn('[Smart Trader] Userscript storage read failed; trying the local fallback.');
         }
 
         try {
             const storedValue = localStorage.getItem(`${STORAGE_PREFIX}${key}`);
             return storedValue === null ? fallbackValue : JSON.parse(storedValue);
-        } catch (error) {
+        } catch {
             throw new Error('Unable to read settings from userscript or local storage.');
         }
     }
@@ -85,13 +85,13 @@
                 GM_setValue(key, value);
                 return;
             }
-        } catch (error) {
+        } catch {
             console.warn('[Smart Trader] Userscript storage write failed; trying the local fallback.');
         }
 
         try {
             localStorage.setItem(`${STORAGE_PREFIX}${key}`, JSON.stringify(value));
-        } catch (error) {
+        } catch {
             throw new Error('Unable to save settings to userscript or local storage.');
         }
     }
@@ -179,9 +179,7 @@
     }
 
     function getTraderId(trader) {
-        return [trader.player_id, trader.user_id, trader.id, trader.trader_id]
-            .map(toPositiveId)
-            .find(Boolean) ?? null;
+        return [trader.player_id, trader.user_id, trader.id, trader.trader_id].map(toPositiveId).find(Boolean) ?? null;
     }
 
     function getTraderName(trader) {
@@ -302,7 +300,7 @@
                                 throw new Error('Expected a JSON object.');
                             }
                             resolve(data);
-                        } catch (error) {
+                        } catch {
                             reject(new Error(`${provider} returned an invalid JSON response.`));
                         }
                     },
@@ -319,7 +317,7 @@
                         reject(new Error(`${provider} request was cancelled.`));
                     }
                 });
-            } catch (error) {
+            } catch {
                 cleanup();
                 reject(new Error(`${provider} request could not be started.`));
             }
@@ -336,12 +334,7 @@
         return true;
     }
 
-    async function verifyTraderLiveStatus(
-        playerId,
-        apiKey,
-        runStatusCache,
-        deadlineAt = Date.now() + TORN_STATUS_ANALYSIS_DEADLINE_MS
-    ) {
+    async function verifyTraderLiveStatus(playerId, apiKey, runStatusCache, deadlineAt = Date.now() + TORN_STATUS_ANALYSIS_DEADLINE_MS) {
         const localResult = runStatusCache.get(playerId);
         if (localResult) return localResult;
 
@@ -376,12 +369,7 @@
         const url = `https://api.torn.com/user/${playerId}?${query.toString()}`;
 
         try {
-            const response = await httpGet(
-                url,
-                'Torn API',
-                Math.min(REQUEST_TIMEOUT_MS, remainingTimeMs),
-                activeTornStatusRequests
-            );
+            const response = await httpGet(url, 'Torn API', Math.min(REQUEST_TIMEOUT_MS, remainingTimeMs), activeTornStatusRequests);
             if (isRecord(response.error)) {
                 const code = Number(response.error.code);
                 const error = new Error(`Torn API error code ${code || 'unknown'}.`);
@@ -457,17 +445,20 @@
             const voteScore = Number(entry.vote_score);
             if (!Number.isFinite(voteScore)) throw new Error('TornExchange returned an invalid vote score.');
 
-            const normalized = normalizeTrader({
-                trader_id: entry.trader_id,
-                player_name: entry.trader,
-                price: entry.price,
-                vote_score: voteScore,
-                rating: {
-                    upvotes: Math.max(voteScore, 0),
-                    downvotes: Math.max(-voteScore, 0),
-                    total: Math.abs(voteScore)
-                }
-            }, 'tornexchange');
+            const normalized = normalizeTrader(
+                {
+                    trader_id: entry.trader_id,
+                    player_name: entry.trader,
+                    price: entry.price,
+                    vote_score: voteScore,
+                    rating: {
+                        upvotes: Math.max(voteScore, 0),
+                        downvotes: Math.max(-voteScore, 0),
+                        total: Math.abs(voteScore)
+                    }
+                },
+                'tornexchange'
+            );
             if (!normalized) throw new Error('TornExchange returned an invalid trader record.');
             return normalized;
         });
@@ -520,8 +511,7 @@
 
         return {
             traders: mergeTraderSources(weav3rTraders, tornExchangeTraders),
-            bestObservedPrice: [...weav3rTraders, ...tornExchangeTraders]
-                .reduce((maximum, trader) => Math.max(maximum, trader.price), 0),
+            bestObservedPrice: [...weav3rTraders, ...tornExchangeTraders].reduce((maximum, trader) => Math.max(maximum, trader.price), 0),
             errors
         };
     }
@@ -534,13 +524,11 @@
         const runStatusCache = new Map();
         const statusErrors = new Set();
         let unknownActivityCount = 0;
- 
+
         for (const item of items) {
             const available = traderMap[item.id]?.traders ?? [];
             if (config.activeOnly) {
-                unknownActivityCount += available.filter((trader) => (
-                    getActivityStatus(trader, maxAgeSec) === 'unknown'
-                )).length;
+                unknownActivityCount += available.filter((trader) => getActivityStatus(trader, maxAgeSec) === 'unknown').length;
             }
             const reputableList = available.filter((trader) => {
                 const upvotes = trader.rating.upvotes;
@@ -569,13 +557,13 @@
                 continue;
             }
 
-            const rankedCandidates = preliminaryCandidates.map((trader) => {
-                const key = getTraderKey(trader);
-                const effectivePrice = trades[key]
-                    ? trader.price * (1 + config.consolidationBoost / 100)
-                    : trader.price;
-                return { trader, effectivePrice };
-            }).sort((left, right) => right.effectivePrice - left.effectivePrice);
+            const rankedCandidates = preliminaryCandidates
+                .map((trader) => {
+                    const key = getTraderKey(trader);
+                    const effectivePrice = trades[key] ? trader.price * (1 + config.consolidationBoost / 100) : trader.price;
+                    return { trader, effectivePrice };
+                })
+                .sort((left, right) => right.effectivePrice - left.effectivePrice);
 
             let bestTrader = null;
             if (!config.activeOnly) {
@@ -584,18 +572,16 @@
                 if (rankedCandidates.some(({ trader }) => !getTraderId(trader))) {
                     statusErrors.add('Some marketplace trader records had no valid Torn player ID and could not be verified.');
                 }
-                const candidatesWithIds = rankedCandidates
-                    .filter(({ trader }) => getTraderId(trader))
-                    .map(({ trader }) => trader);
+                const candidatesWithIds = rankedCandidates.filter(({ trader }) => getTraderId(trader)).map(({ trader }) => trader);
 
                 for (let index = 0; index < candidatesWithIds.length; index += TORN_STATUS_CONCURRENCY) {
                     const batch = candidatesWithIds.slice(index, index + TORN_STATUS_CONCURRENCY);
                     if (onStatusUpdate) {
                         onStatusUpdate(`Checking Torn status for ${batch.length} candidate trader(s)...`);
                     }
-                    const statuses = await Promise.all(batch.map((trader) => (
-                        verifyTraderLiveStatus(getTraderId(trader), config.apiKey, runStatusCache, deadlineAt)
-                    )));
+                    const statuses = await Promise.all(
+                        batch.map((trader) => verifyTraderLiveStatus(getTraderId(trader), config.apiKey, runStatusCache, deadlineAt))
+                    );
 
                     statuses.forEach((status) => {
                         if (status.state === 'unknown' && status.error) statusErrors.add(status.error);
@@ -642,7 +628,7 @@
             unknownActivityCount
         };
     }
- 
+
     // ==========================================
     // FLAT TORN NATIVE CSS
     // ==========================================
@@ -741,6 +727,51 @@
             .tc-st-settings-panel.open {
                 display: block !important;
             }
+            .tc-st-settings-panel legend,
+            .tc-st-settings-panel caption,
+            .tc-st-settings-panel th {
+                color: #dddddd !important;
+            }
+            .tc-st-settings-panel legend {
+                padding: 0 4px !important;
+                font-size: 12px !important;
+            }
+            .tc-st-settings-panel fieldset label {
+                color: #aaaaaa !important;
+                font-size: 11px !important;
+            }
+            .tc-st-settings-panel td {
+                color: #bbbbbb !important;
+            }
+            .tc-st-settings-panel a {
+                color: #8bbcef !important;
+                text-decoration: underline !important;
+            }
+            .tc-st-settings-panel a:hover,
+            .tc-st-settings-panel a:focus {
+                color: #b5d6f7 !important;
+            }
+            .tc-st-settings-panel input[type="text"],
+            .tc-st-settings-panel input[type="password"],
+            .tc-st-settings-panel input[type="number"] {
+                height: 22px !important;
+                background: #0d0d0d !important;
+                border: 1px solid #333333 !important;
+                border-radius: 3px !important;
+                color: #ffffff !important;
+                font-size: 11px !important;
+                padding: 0 6px !important;
+            }
+            .tc-st-settings-panel fieldset input {
+                margin-top: 3px !important;
+            }
+            .tc-st-settings-panel input::placeholder {
+                color: #666666 !important;
+            }
+            .tc-st-settings-panel input:focus-visible {
+                outline: 1px solid #669c04 !important;
+                border-color: #669c04 !important;
+            }
             .tc-st-filters-bar {
                 display: grid !important;
                 grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)) !important;
@@ -751,6 +782,7 @@
                 font-size: 11px !important;
                 color: #aaaaaa !important;
                 font-family: Arial, Helvetica, sans-serif !important;
+                position: relative !important;
             }
             .tc-st-filter-item label {
                 display: flex !important;
@@ -771,8 +803,9 @@
                 accent-color: #669c04 !important;
                 cursor: pointer !important;
             }
+            /* Tooltips anchor to the filter bar so hidden ones never widen the page. */
             .tc-tooltip-wrap {
-                position: relative !important;
+                position: static !important;
                 display: inline-flex !important;
                 align-items: center !important;
                 cursor: help !important;
@@ -791,10 +824,10 @@
                 visibility: hidden !important;
                 opacity: 0 !important;
                 position: absolute !important;
-                bottom: 22px !important;
-                left: 50% !important;
-                transform: translateX(-50%) !important;
-                width: 230px !important;
+                bottom: 100% !important;
+                left: 0 !important;
+                right: 0 !important;
+                width: auto !important;
                 background: #111111 !important;
                 color: #cccccc !important;
                 border: 1px solid #3a3a3a !important;
@@ -900,6 +933,9 @@
                 margin-bottom: 8px !important;
                 font-family: Arial, Helvetica, sans-serif !important;
                 box-shadow: none !important;
+                box-sizing: border-box !important;
+                max-width: 100% !important;
+                overflow-wrap: anywhere !important;
             }
             .tc-st-badge-up {
                 background: #1c3611 !important;
@@ -963,6 +999,9 @@
                 .tc-item-row-ctrl {
                     margin-left: 2px !important;
                 }
+                .tc-st-trade-card {
+                    padding: 8px !important;
+                }
             }
         `;
 
@@ -970,7 +1009,7 @@
             try {
                 GM_addStyle(css);
                 return;
-            } catch (error) {
+            } catch {
                 console.warn('[Smart Trader] Userscript style injection failed; using a style element.');
             }
         }
@@ -979,17 +1018,17 @@
         styleElement.textContent = css;
         (document.head || document.documentElement).appendChild(styleElement);
     }
- 
+
     // ==========================================
     // TOP PANEL COMPONENT
     // ==========================================
     function injectTopPanel() {
         if (document.getElementById('tc-native-smart-trader')) return;
- 
+
         const contentTitle = document.querySelector('.content-title');
         const contentWrapper = document.querySelector('.content-wrapper');
         if (!contentWrapper) return;
- 
+
         let cfg;
         try {
             cfg = getConfig();
@@ -1192,17 +1231,17 @@
         panel.querySelector('#lbl-min-up').textContent = String(cfg.minUpvotes);
         panel.querySelector('#lbl-cl-b').textContent = `${cfg.consolidationBoost}%`;
         panel.querySelector('#lbl-active-mins').textContent = String(cfg.lastActionMinutes);
- 
+
         if (contentTitle) {
             contentTitle.insertAdjacentElement('afterend', panel);
         } else {
             contentWrapper.prepend(panel);
         }
- 
+
         lastSavedConfig = { ...cfg };
         bindPanelEvents(panel);
     }
- 
+
     function bindPanelEvents(panel) {
         const setupSlider = (id, lblId, suffix = '') => {
             const el = panel.querySelector(`#${id}`);
@@ -1213,16 +1252,16 @@
                 saveCurrentConfig();
             });
         };
- 
+
         setupSlider('rng-min-profit', 'lbl-min-profit', '%');
         setupSlider('rng-min-rating', 'lbl-min-rating', '%');
         setupSlider('rng-min-up', 'lbl-min-up');
         setupSlider('rng-cl-b', 'lbl-cl-b', '%');
- 
+
         const btnSettings = panel.querySelector('#tc-st-btn-settings');
         const settingsBox = panel.querySelector('#tc-st-settings-box');
         const btnCloseSettings = panel.querySelector('#tc-st-settings-close');
- 
+
         btnSettings.addEventListener('click', () => {
             const isOpen = settingsBox.classList.toggle('open');
             btnSettings.setAttribute('aria-expanded', String(isOpen));
@@ -1233,22 +1272,22 @@
             btnSettings.setAttribute('aria-expanded', 'false');
             btnSettings.focus();
         });
- 
+
         const chkActive = panel.querySelector('#tc-st-chk-active');
         chkActive.addEventListener('change', saveCurrentConfig);
- 
+
         const chkTeEnabled = panel.querySelector('#tc-st-chk-te-enabled');
         chkTeEnabled.addEventListener('change', saveCurrentConfig);
- 
+
         const apiKeyInput = panel.querySelector('#tc-st-cfg-api-key');
         apiKeyInput.addEventListener('change', saveCurrentConfig);
- 
+
         const teKeyInput = panel.querySelector('#tc-st-cfg-te-key');
         teKeyInput.addEventListener('change', saveCurrentConfig);
 
         const preferredInputs = [1, 2, 3].map((index) => panel.querySelector(`#tc-st-preferred-${index}`));
         preferredInputs.forEach((input) => input.addEventListener('change', saveCurrentConfig));
- 
+
         const actionMinInput = panel.querySelector('#tc-st-cfg-action-min');
         actionMinInput.addEventListener('input', () => {
             const value = Math.min(1440, Math.max(5, Number.parseInt(actionMinInput.value, 10) || 120));
@@ -1258,7 +1297,7 @@
             actionMinInput.value = String(Math.min(1440, Math.max(5, Number.parseInt(actionMinInput.value, 10) || 120)));
             saveCurrentConfig();
         });
- 
+
         function saveCurrentConfig() {
             let config;
             let preferredTraderIds;
@@ -1290,11 +1329,11 @@
                 return;
             }
 
-            const configChanged = Object.keys(config).some((key) => (
+            const configChanged = Object.keys(config).some((key) =>
                 key === 'preferredTraderIds'
                     ? JSON.stringify(config[key]) !== JSON.stringify(lastSavedConfig[key])
                     : config[key] !== lastSavedConfig[key]
-            ));
+            );
             if (configChanged) {
                 invalidateCurrentAnalysis('Settings changed during analysis. Current results will be discarded.');
             }
@@ -1311,35 +1350,36 @@
             }
             lastSavedConfig = { ...config };
         }
- 
+
         panel.querySelector('#tc-st-btn-sel-all').addEventListener('click', () => {
-            document.querySelectorAll('.tc-item-row-ctrl input[type="checkbox"]').forEach(cb => {
+            document.querySelectorAll('.tc-item-row-ctrl input[type="checkbox"]').forEach((cb) => {
                 const row = cb.closest('li');
                 if (!row) return;
-                const isVisible = row.offsetParent !== null &&
-                                  row.getBoundingClientRect().height > 0 &&
-                                  window.getComputedStyle(row).visibility !== 'hidden';
+                const isVisible =
+                    row.offsetParent !== null &&
+                    row.getBoundingClientRect().height > 0 &&
+                    window.getComputedStyle(row).visibility !== 'hidden';
                 if (isVisible && !cb.checked) {
                     cb.checked = true;
                     cb.dispatchEvent(new Event('change'));
                 }
             });
         });
- 
+
         panel.querySelector('#tc-st-btn-clear').addEventListener('click', () => {
             invalidateCurrentAnalysis('Selection cleared. Results from the active analysis will be discarded.');
             selectedItems.clear();
-            document.querySelectorAll('.tc-item-row-ctrl input[type="checkbox"]').forEach(cb => {
+            document.querySelectorAll('.tc-item-row-ctrl input[type="checkbox"]').forEach((cb) => {
                 cb.checked = false;
             });
             updateCounter();
             panel.querySelector('#tc-st-results-container').style.display = 'none';
         });
- 
+
         panel.querySelector('#tc-st-btn-run').addEventListener('click', runBuyerAnalysis);
         panel.querySelector('#tc-st-btn-te-load').addEventListener('click', loadTornExchangeListingsFromButton);
     }
- 
+
     function updateCounter() {
         const count = selectedItems.size;
         const pill = document.getElementById('tc-st-selected-counter');
@@ -1347,10 +1387,19 @@
             pill.textContent = `${count} item${count === 1 ? '' : 's'} selected`;
         }
     }
- 
+
     // ==========================================
     // SEAMLESS IN-ROW INJECTION
     // ==========================================
+    function getRowItemName(row, itemId) {
+        // Check selectors by priority; a combined selector would match the outer .name-wrap first,
+        // which includes the quantity and text injected by other scripts.
+        const nameElement = ['.name', '.item-name', '.title', '.name-wrap', '.desc']
+            .map((selector) => row.querySelector(selector))
+            .find((element) => element?.textContent.trim());
+        return nameElement?.textContent.trim().replace(/\s+/g, ' ') || `Item #${itemId}`;
+    }
+
     function injectRowControls() {
         const itemRows = document.querySelectorAll('ul.items-cont > li[data-item], .items-list li[data-item]');
 
@@ -1362,8 +1411,7 @@
             const itemId = toPositiveId(rawId);
             if (!itemId) return;
 
-            const nameElement = row.querySelector('.title, .item-name, .name, .name-wrap, .desc');
-            const itemName = nameElement?.textContent.trim() || `Item #${itemId}`;
+            const itemName = getRowItemName(row, itemId);
             let quantity = 1;
             const qtyEl = row.querySelector('.qty, .quantity, .amount, .count');
             if (qtyEl) {
@@ -1486,9 +1534,8 @@
         try {
             const traders = await fetchWeav3rTraders(itemId);
             weav3rResults.set(itemId, { status: 'success', traders, timestamp: Date.now() });
-            statusElement.textContent = traders.length > 0
-                ? `${traders.length} Weav3r offer(s) loaded.`
-                : 'Weav3r returned no offers for this item.';
+            statusElement.textContent =
+                traders.length > 0 ? `${traders.length} Weav3r offer(s) loaded.` : 'Weav3r returned no offers for this item.';
             reportStatus(`Weav3r lookup completed for ${itemName}.`);
         } catch (error) {
             weav3rResults.set(itemId, { status: 'error', traders: [], error: error.message });
@@ -1552,7 +1599,7 @@
             button.disabled = false;
         }
     }
- 
+
     function createBadge(text, className, title = '') {
         const badge = document.createElement('span');
         badge.className = className;
@@ -1570,6 +1617,8 @@
         tradeLink.rel = 'noopener noreferrer';
         tradeLink.className = 'tc-st-btn tc-st-btn-action';
         tradeLink.style.textDecoration = 'none';
+        tradeLink.style.flexShrink = '0';
+        tradeLink.style.whiteSpace = 'nowrap';
         tradeLink.textContent = 'Start Trade';
         return tradeLink;
     }
@@ -1577,11 +1626,16 @@
     function renderPreferredTraders(items, traderMap, preferredTraderIds, cardsDeck) {
         if (preferredTraderIds.length === 0) return;
 
-        const heading = document.createElement('h3');
+        const heading = document.createElement('div');
+        heading.setAttribute('role', 'heading');
+        heading.setAttribute('aria-level', '3');
+        heading.style.cssText = 'clear:both; font-size:13px; font-weight:bold; line-height:1.3; color:#fff; margin:12px 0 4px;';
         heading.textContent = 'Preferred Weav3r traders';
         cardsDeck.appendChild(heading);
         const explanation = document.createElement('p');
-        explanation.textContent = 'Prices compare with the highest loaded offer per item, before filters. Preferred offers and live status are not verified; check before trading.';
+        explanation.style.cssText = 'font-size:11px; line-height:1.4; color:#aaa; margin:0 0 8px;';
+        explanation.textContent =
+            'Prices compare with the highest loaded offer per item, before filters. Preferred offers and live status are not verified; check before trading.';
         cardsDeck.appendChild(explanation);
 
         preferredTraderIds.forEach((traderId) => {
@@ -1589,16 +1643,20 @@
             card.className = 'tc-st-trade-card';
             const offers = items.map((item) => {
                 const result = weav3rResults.get(item.id);
-                const trader = result?.status === 'success'
-                    ? result.traders.filter((entry) => getTraderId(entry) === traderId)
-                        .reduce((best, entry) => !best || entry.price > best.price ? entry : best, null)
-                    : null;
+                const trader =
+                    result?.status === 'success'
+                        ? result.traders
+                              .filter((entry) => getTraderId(entry) === traderId)
+                              .reduce((best, entry) => (!best || entry.price > best.price ? entry : best), null)
+                        : null;
                 return { item, result, trader };
             });
             const knownTrader = offers.find((offer) => offer.trader)?.trader;
             const title = document.createElement('div');
-            title.style.cssText = 'display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; overflow-wrap:anywhere;';
+            title.style.cssText =
+                'display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; overflow-wrap:anywhere;';
             const name = document.createElement('strong');
+            name.style.cssText = 'flex:1 1 140px; min-width:0; overflow-wrap:anywhere;';
             name.textContent = knownTrader ? `${getTraderName(knownTrader)} [${traderId}]` : `Trader #${traderId}`;
             title.append(name, createTradeLink(traderId));
             card.appendChild(title);
@@ -1607,7 +1665,7 @@
                 const row = document.createElement('p');
                 row.style.cssText = 'margin:6px 0; overflow-wrap:anywhere;';
                 if (!result) {
-                    row.textContent = `${item.name}: Weav3r offers not loaded.`;
+                    row.textContent = `${item.name}: Weav3r offers not loaded. Use Load Weav3r on this item first.`;
                 } else if (result.status === 'error') {
                     row.textContent = `${item.name}: Weav3r lookup failed: ${result.error}`;
                 } else if (!trader) {
@@ -1617,9 +1675,10 @@
                     const difference = trader.price - bestPrice;
                     const percentage = (difference / bestPrice) * 100;
                     const sign = difference < 0 ? '-' : '+';
-                    row.textContent = `${formatNum(item.sellQty)}x ${item.name}: ${formatMoney(trader.price)} each; `
-                        + `${sign}${formatMoney(Math.abs(difference))} each (${sign}${formatMoney(Math.abs(difference * item.sellQty))} total, `
-                        + `${percentage.toFixed(1)}%) vs best loaded offer ${formatMoney(bestPrice)}.`;
+                    row.textContent =
+                        `${formatNum(item.sellQty)}x ${item.name}: ${formatMoney(trader.price)} each; ` +
+                        `${sign}${formatMoney(Math.abs(difference))} each (${sign}${formatMoney(Math.abs(difference * item.sellQty))} total, ` +
+                        `${percentage.toFixed(1)}%) vs best loaded offer ${formatMoney(bestPrice)}.`;
                 }
                 card.appendChild(row);
             });
@@ -1665,24 +1724,25 @@
 
             const upvotes = trader.rating.upvotes;
             const downvotes = trader.rating.downvotes;
-            traderDetails.appendChild(createBadge(
-                `👍 ${formatNum(upvotes)} / 👎 ${formatNum(downvotes)}`,
-                'tc-st-badge-up',
-                trader.source === 'tornexchange'
-                    ? `Rating mapped from TornExchange vote score ${trader.vote_score}.`
-                    : 'Rating from Weav3r marketplace.'
-            ));
-            traderDetails.appendChild(createBadge(
-                `${trade.items.length} item(s)`,
-                'tc-st-badge-items'
-            ));
-            traderDetails.appendChild(createBadge(
-                trader.source === 'tornexchange' ? 'TE' : 'W3',
-                trader.source === 'tornexchange' ? 'tc-st-badge-te' : 'tc-st-badge-w3',
-                trader.source === 'tornexchange'
-                    ? 'Price and trader information from TornExchange.'
-                    : 'Price and trader information from Weav3r.'
-            ));
+            traderDetails.appendChild(
+                createBadge(
+                    `👍 ${formatNum(upvotes)} / 👎 ${formatNum(downvotes)}`,
+                    'tc-st-badge-up',
+                    trader.source === 'tornexchange'
+                        ? `Rating mapped from TornExchange vote score ${trader.vote_score}.`
+                        : 'Rating from Weav3r marketplace.'
+                )
+            );
+            traderDetails.appendChild(createBadge(`${trade.items.length} item(s)`, 'tc-st-badge-items'));
+            traderDetails.appendChild(
+                createBadge(
+                    trader.source === 'tornexchange' ? 'TE' : 'W3',
+                    trader.source === 'tornexchange' ? 'tc-st-badge-te' : 'tc-st-badge-w3',
+                    trader.source === 'tornexchange'
+                        ? 'Price and trader information from TornExchange.'
+                        : 'Price and trader information from Weav3r.'
+                )
+            );
 
             if (trader.last_action > 0) {
                 const activity = document.createElement('span');
@@ -1698,9 +1758,7 @@
             copyButton.className = 'tc-st-btn';
             copyButton.textContent = 'Copy Items';
             copyButton.addEventListener('click', async () => {
-                const copyText = trade.items
-                    .map((entry) => `${formatNum(entry.item.sellQty)}x ${entry.item.name}`)
-                    .join(', ');
+                const copyText = trade.items.map((entry) => `${formatNum(entry.item.sellQty)}x ${entry.item.name}`).join(', ');
                 try {
                     if (!navigator.clipboard?.writeText) {
                         throw new Error('Clipboard access is unavailable in this browser.');
@@ -1725,7 +1783,8 @@
             itemList.style.cssText = 'margin-top:8px; font-size:12px;';
             trade.items.forEach((entry) => {
                 const itemRow = document.createElement('div');
-                itemRow.style.cssText = 'display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px; padding:3px 0; border-bottom:1px dotted #333333;';
+                itemRow.style.cssText =
+                    'display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px; padding:3px 0; border-bottom:1px dotted #333333;';
 
                 const itemSummary = document.createElement('span');
                 itemSummary.append(document.createTextNode(`${formatNum(entry.item.sellQty)}x `));
@@ -1768,9 +1827,7 @@
             heading.textContent = 'No buyers met the loaded filters for:';
             const items = document.createElement('p');
             items.style.cssText = 'color:#999999; font-weight:normal;';
-            items.textContent = unassignedItems
-                .map((item) => `${formatNum(item.sellQty)}x ${item.name}`)
-                .join(', ');
+            items.textContent = unassignedItems.map((item) => `${formatNum(item.sellQty)}x ${item.name}`).join(', ');
             unassignedBox.append(heading, items);
             cardsDeck.appendChild(unassignedBox);
         }
@@ -1782,7 +1839,7 @@
         const resultsBox = document.getElementById('tc-st-results-container');
         const statusEl = document.getElementById('tc-st-results-status');
         const cardsDeck = document.getElementById('tc-st-cards-deck');
- 
+
         if (analysisRunning || !runButton || !resultsBox || !statusEl || !cardsDeck) return;
         if (items.length === 0) {
             reportStatus('Select at least one inventory item before analyzing buyers.');
@@ -1818,15 +1875,14 @@
                 itemData.errors.forEach((error) => sourceErrors.add(`${item.name}: ${error}`));
             });
 
-            const hasCurrentTornExchangeData = config.teEnabled
-                && teBulkState.status === 'success'
-                && Date.now() - teBulkState.timestamp < TE_BULK_CACHE_TTL_MS;
-            const hasMarketplaceData = items.some((item) => (
-                weav3rResults.get(item.id)?.status === 'success' || hasCurrentTornExchangeData
-            ));
+            const hasCurrentTornExchangeData =
+                config.teEnabled && teBulkState.status === 'success' && Date.now() - teBulkState.timestamp < TE_BULK_CACHE_TTL_MS;
+            const hasMarketplaceData = items.some((item) => weav3rResults.get(item.id)?.status === 'success' || hasCurrentTornExchangeData);
             if (!hasMarketplaceData) {
                 const prompt = document.createElement('p');
-                prompt.textContent = 'No marketplace listings are loaded. Use a Weav3r button for each item and, if enabled, load TornExchange listings in Settings.';
+                prompt.style.cssText = 'font-size:12px; line-height:1.4; margin:0 0 8px;';
+                prompt.textContent =
+                    'No marketplace listings are loaded. Use a Weav3r button for each item and, if enabled, load TornExchange listings in Settings.';
                 cardsDeck.appendChild(prompt);
                 renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck);
                 statusEl.textContent = Array.from(sourceErrors).join(' ');
@@ -1842,9 +1898,10 @@
             renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck);
             if (result.grouped.length === 0) {
                 const emptyMessage = document.createElement('p');
-                emptyMessage.textContent = sourceErrors.size > 0
-                    ? 'No recommendations from the loaded sources. Some marketplace data is missing or unavailable; review the source messages.'
-                    : 'No buyers matched the loaded marketplace data and selected filters.';
+                emptyMessage.textContent =
+                    sourceErrors.size > 0
+                        ? 'No recommendations from the loaded sources. Some marketplace data is missing or unavailable; review the source messages.'
+                        : 'No buyers matched the loaded marketplace data and selected filters.';
                 cardsDeck.prepend(emptyMessage);
             }
 
@@ -1876,7 +1933,7 @@
             }
         }
     }
- 
+
     // ==========================================
     // INITIALIZATION & OBSERVER
     // ==========================================
@@ -1884,7 +1941,7 @@
         injectStyles();
         injectTopPanel();
         injectRowControls();
- 
+
         let frameScheduled = false;
         const observer = new MutationObserver(() => {
             if (frameScheduled) return;
@@ -1895,10 +1952,10 @@
                 injectRowControls();
             });
         });
- 
+
         observer.observe(document.body, { childList: true, subtree: true });
     }
- 
+
     if (document.readyState === 'loading') {
         document.addEventListener('DOMContentLoaded', init);
     } else {

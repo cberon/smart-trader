@@ -28,6 +28,9 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         buildTradeNote,
         takePendingTradeNote,
         getTradeStartTarget,
+        findTradeDescriptionInput,
+        fillTradeDescription,
+        createCopyNoteButton,
         selectedItems,
         weav3rResults
     };
@@ -35,8 +38,30 @@ const testHook = `    globalThis.__smartTraderTestApi = {
 
 assert.ok(source.includes(hookMarker), 'userscript initialization marker should exist');
 
+class FakeEvent {
+    constructor(type, init = {}) {
+        this.type = type;
+        this.bubbles = Boolean(init.bubbles);
+    }
+}
+
+class FakeTextControl {
+    constructor(tagName = 'TEXTAREA', maxLength = -1) {
+        this.tagName = tagName;
+        this.maxLength = maxLength;
+        this.value = '';
+        this.events = [];
+    }
+
+    dispatchEvent(event) {
+        this.events.push(event);
+        return true;
+    }
+}
+
 function createHarness(storageEntries = {}, elements = {}) {
     const storage = new Map(Object.entries(storageEntries));
+    const clipboardWrites = [];
     const document = {
         readyState: 'loading',
         addEventListener() {},
@@ -45,7 +70,10 @@ function createHarness(storageEntries = {}, elements = {}) {
                 textContent: '',
                 style: {},
                 children: [],
-                addEventListener() {},
+                listeners: {},
+                addEventListener(type, listener) {
+                    this.listeners[type] = listener;
+                },
                 setAttribute(name, value) {
                     this[name] = String(value);
                 },
@@ -91,6 +119,12 @@ function createHarness(storageEntries = {}, elements = {}) {
         },
         URL,
         URLSearchParams,
+        Event: FakeEvent,
+        KeyboardEvent: FakeEvent,
+        HTMLInputElement: FakeTextControl,
+        HTMLTextAreaElement: FakeTextControl,
+        navigator: { clipboard: { writeText: async (text) => clipboardWrites.push(text) } },
+        clipboardWrites,
         window
     };
     const instrumentedSource = source.replace(hookMarker, `${testHook}${hookMarker}`);
@@ -533,7 +567,10 @@ test('a loaded Weav3r offer produces a trade recommendation without another mark
     assert.match(lookupStatus.textContent, /1 Weav3r offer/);
     assert.match(analysisStatus.textContent, /1 trade\(s\) recommended.*\$300/);
     const card = cardsDeck.children[0];
-    assert.equal(card.children[0].children[1].children[1].href, 'https://www.torn.com/trade.php#step=start&userID=123');
+    assert.equal(
+        card.children[0].children[1].children.find((child) => child.href).href,
+        'https://www.torn.com/trade.php#step=start&userID=123'
+    );
     assert.equal(card.children[2].textContent, 'Trade subtotal: $300');
 });
 
@@ -637,12 +674,15 @@ test('preferred comparisons use Weav3r prices and highest loaded offer without f
     assert.equal(deck.children.length, 4);
     const card = deck.children[2];
     assert.equal(card.children[0].children[0].textContent, '<Trader> [123]');
-    assert.equal(card.children[0].children[1].href, 'https://www.torn.com/trade.php#step=start&userID=123');
+    assert.equal(
+        card.children[0].children[1].children.find((child) => child.href).href,
+        'https://www.torn.com/trade.php#step=start&userID=123'
+    );
     assert.match(card.children[1].textContent, /\$90 each; -\$10 each \(-\$30 total, -10\.0%\)/);
     assert.match(card.children[2].textContent, /No Weav3r offer found/);
     assert.match(card.children[3].textContent, /lookup failed: Network error/);
     assert.match(card.children[4].textContent, /offers not loaded/);
-    assert.equal(deck.children[3].children[0].children[1].href, 'https://www.torn.com/trade.php#step=start&userID=456');
+    assert.equal(deck.children[3].children[0].children[1].children[0].href, 'https://www.torn.com/trade.php#step=start&userID=456');
 });
 
 test('preferred comparison benchmark includes offers from the same trader on both providers', async () => {
@@ -731,7 +771,7 @@ test('analysis shows preferred links and missing-data status when no listings ar
     await api.runBuyerAnalysis();
 
     assert.match(cardsDeck.children[3].children[1].textContent, /Weav3r offers not loaded/);
-    assert.match(cardsDeck.children[3].children[0].children[1].href, /userID=123/);
+    assert.match(cardsDeck.children[3].children[0].children[1].children[0].href, /userID=123/);
 });
 
 test('trade note matches the Torn trade description format', () => {
@@ -773,4 +813,58 @@ test('trade start target reads the trader only from the start step', () => {
     assert.equal(api.getTradeStartTarget({ hash: '', search: '?step=start&userID=12' }), 12);
     assert.equal(api.getTradeStartTarget({ hash: '#step=view&ID=99', search: '' }), null);
     assert.equal(api.getTradeStartTarget({ hash: '#step=start&userID=abc', search: '' }), null);
+});
+
+test('trade description fill sets an empty field and raises the events Torn listens for', () => {
+    const { api, context } = createHarness();
+    const input = new context.HTMLTextAreaElement();
+
+    assert.equal(api.fillTradeDescription(input, '1x Xanax: $1 each | $1'), true);
+    assert.equal(input.value, '1x Xanax: $1 each | $1');
+    assert.deepEqual(
+        input.events.map((event) => [event.type, event.bubbles]),
+        [
+            ['input', true],
+            ['change', true],
+            ['keyup', true]
+        ]
+    );
+});
+
+test('trade description fill keeps user text and respects the field length limit', () => {
+    const { api, context } = createHarness();
+    const typed = new context.HTMLTextAreaElement();
+    typed.value = 'my own note';
+    assert.equal(api.fillTradeDescription(typed, 'replacement'), false);
+    assert.equal(typed.value, 'my own note');
+    assert.equal(typed.events.length, 0);
+
+    const limited = new context.HTMLTextAreaElement('TEXTAREA', 5);
+    assert.equal(api.fillTradeDescription(limited, '16x Ceibo Flower'), true);
+    assert.equal(limited.value, '16x C');
+});
+
+test('trade description input lookup uses only the start-trade form selectors', () => {
+    const { api } = createHarness();
+    const textarea = { id: 'description' };
+    const queried = [];
+    const root = {
+        querySelector(selector) {
+            queried.push(selector);
+            return selector === '.init-trade textarea' ? textarea : null;
+        }
+    };
+
+    assert.equal(api.findTradeDescriptionInput(root), textarea);
+    assert.deepEqual(queried, ['.init-trade .inputs textarea', '.init-trade textarea']);
+});
+
+test('copy note button writes the trade description to the clipboard', async () => {
+    const { api, context } = createHarness();
+    const button = api.createCopyNoteButton('2x Xanax: $1 each | $2');
+
+    assert.equal(button.textContent, 'Copy Note');
+    await button.listeners.click();
+    assert.deepEqual(context.clipboardWrites, ['2x Xanax: $1 each | $2']);
+    assert.equal(button.textContent, 'Copied');
 });

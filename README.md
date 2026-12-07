@@ -42,7 +42,7 @@ The script requires the permissions listed in its metadata: cross-origin request
 - **Active in Torn** filters by known recent activity and checks current travel status through the Torn API. Unknown status is excluded rather than assumed active.
 - **Max Inactivity Window** sets the activity lookback period.
 - **Query TornExchange** enables or disables its optional listing source; use its separate load button to request listings.
-- **Preferred Weav3r traders** accepts up to three unique Torn player IDs. Load Weav3r offers for each selected item to compare their prices against the highest loaded offer from either source. Comparisons show per-item and quantity-adjusted differences, even when filters would exclude a trader. They do not verify live status or indicate that a trader is eligible, and missing or failed lookups are shown separately.
+- **Preferred Weav3r traders** accepts up to three unique Torn player IDs. Load Weav3r offers for each selected item to compare their prices against the highest loaded offer from either source. Comparisons show per-item and quantity-adjusted differences, even when filters would exclude a trader. They do not verify live status or indicate that a trader is eligible, and missing or failed lookups are shown separately. Weav3r's per-item lookup can omit some traders, so each preferred card also has a **Load pricelist** button that fetches that trader's full Weav3r pricelist once per click. Prices found only in the pricelist are labelled "(Weav3r pricelist)" and are included in that trader's trade note.
 
 Values are initially set in `src/smart-trader.user.js`; user changes are stored by the userscript manager when available, or in localStorage on Torn as a compatibility fallback.
 
@@ -54,6 +54,7 @@ The current implementation uses these services:
 | ------------ | ------------------------------------- | ---------------------------------------------- | ------------------------------------------------- |
 | Torn API     | Trader ID and the user's Torn API key | Check a trader's live travel status            | User runs analysis with Active in Torn enabled    |
 | Weav3r       | One inventory item ID                 | Retrieve trader offers and marketplace ratings | User clicks that item's lookup button             |
+| Weav3r       | One preferred trader ID               | Retrieve that trader's full buy pricelist      | User clicks Load pricelist on a preferred card    |
 | TornExchange | User-provided API key when enabled    | Retrieve its bulk listing data                 | User clicks the separate TornExchange load button |
 
 Settings, including configured keys, are persisted in userscript-manager storage when available, with localStorage on Torn as a fallback. API keys are sent only to the service that uses each key; Torn's API contract and the current marketplace integrations use request URLs, so avoid sharing URLs or browser diagnostics that might contain credentials. Do not reuse sensitive credentials or share them with other users. Review each provider's current terms before use.
@@ -61,7 +62,7 @@ Settings, including configured keys, are persisted in userscript-manager storage
 | Disclosure field      | Current behavior                                                                                                                     |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | Data Storage          | Settings and keys are stored locally until cleared; marketplace listings are held in page memory                                     |
-| Data Sharing          | The named service owners receive request data: Torn API gets trader IDs and its key; Weav3r gets item IDs; TornExchange gets its key |
+| Data Sharing          | The named service owners receive request data: Torn API gets trader IDs and its key; Weav3r gets item IDs and preferred trader IDs; TornExchange gets its key |
 | Purpose of Use        | Other: check travel status, compare offers, and help the player prepare a trade                                                      |
 | Key Storage & Sharing | Keys are stored locally and sent in request URLs only to their named service; not shared with other users                            |
 | Key Access Level      | Use a Torn API key with Public access; TornExchange key requirements are set by that provider                                        |
@@ -71,7 +72,7 @@ Settings, including configured keys, are persisted in userscript-manager storage
 > [!WARNING]
 > This request flow avoids fetching Torn HTML and does not make marketplace requests from Find Best Buyers. It does not establish Torn approval or guarantee that third-party marketplace data exchange is permitted. Check the current Torn rules and obtain any required manual review before distributing, publishing, or using the script.
 
-The script does not fetch or parse Torn profile HTML. Each Weav3r lookup is a separate user action for one item; TornExchange is an optional separate bulk request. Live status uses the Torn API and unknown status fails closed. Review the [repository agent instructions](AGENTS.md) and applicable skill files before changing or releasing the script.
+The script does not fetch or parse Torn profile HTML. Each Weav3r lookup is a separate user action for one item or one preferred trader pricelist; TornExchange is an optional separate bulk request. Live status uses the Torn API and unknown status fails closed. Review the [repository agent instructions](AGENTS.md) and applicable skill files before changing or releasing the script.
 
 ## Development and verification
 

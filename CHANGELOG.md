@@ -2,6 +2,16 @@
 
 All notable changes to the Torn City Smart Trader userscript are recorded here. Versions follow [Semantic Versioning](https://semver.org/) and match the `@version` header in [src/smart-trader.user.js](src/smart-trader.user.js).
 
+## [5.10.0] - 2026-12-06
+
+### Added
+
+- **Load pricelist** button on each preferred trader card. Weav3r's per-item lookup can leave out some traders, so this button fetches one trader's full Weav3r pricelist, with one request per click. Prices found only there are labelled "(Weav3r pricelist)", compared with the best loaded offer and added to the trade note.
+
+### Fixed
+
+- Preferred trader rows no longer divide by zero when no other offer is loaded for an item.
+
 ## [5.9.0] - 2026-12-06
 
 ### Added

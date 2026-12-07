@@ -1,6 +1,6 @@
 # Torn API Key Error Codes
 
-Where the api.torn.com endpoint is used, below is the list of error codes.
+All api.torn.com endpoints use the following error codes as default values:
 
 0 => Unknown error : Unhandled error, should not occur.
 1 => Key is empty : Private key is empty in current request.

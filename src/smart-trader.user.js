@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn City - Smart Trader
 // @namespace    https://torn.com/
-// @version      5.6.1
+// @version      5.7.0
 // @description  Compare manually loaded marketplace offers and prepare item trade recommendations on Torn.
 // @author       MegaDongMan
 // @license      MIT
@@ -31,7 +31,8 @@
         activeOnly: true,
         lastActionMinutes: 120,
         teApiKey: '',
-        teEnabled: false
+        teEnabled: false,
+        preferredTraderIds: []
     };
  
     const STORAGE_PREFIX = 'tc_smart_trader_';
@@ -109,6 +110,20 @@
         return fallbackValue;
     }
 
+    function validatePreferredTraderIds(values) {
+        if (!Array.isArray(values) || values.length > 3) {
+            throw new Error('Enter up to three preferred trader IDs.');
+        }
+        const ids = values.map((value) => String(value).trim()).filter((value) => value !== '');
+        if (ids.some((value) => !/^[1-9]\d*$/.test(value) || !toPositiveId(value))) {
+            throw new Error('Preferred trader IDs must be positive whole Torn player IDs.');
+        }
+        if (new Set(ids).size !== ids.length) {
+            throw new Error('Preferred trader IDs must be unique.');
+        }
+        return ids.map(Number);
+    }
+
     function getConfig() {
         return {
             apiKey: String(getStoredValue('tc_torn_api_key', DEFAULT_CONFIG.apiKey) ?? ''),
@@ -119,7 +134,8 @@
             activeOnly: readBoolean('tc_active_only', DEFAULT_CONFIG.activeOnly),
             lastActionMinutes: readNumber('tc_last_act_min', DEFAULT_CONFIG.lastActionMinutes, 5, 1440),
             teApiKey: String(getStoredValue('tc_te_api_key', DEFAULT_CONFIG.teApiKey) ?? ''),
-            teEnabled: readBoolean('tc_te_enabled', DEFAULT_CONFIG.teEnabled)
+            teEnabled: readBoolean('tc_te_enabled', DEFAULT_CONFIG.teEnabled),
+            preferredTraderIds: validatePreferredTraderIds(getStoredValue('tc_preferred_trader_ids', []))
         };
     }
 
@@ -133,7 +149,8 @@
             tc_active_only: Boolean(config.activeOnly),
             tc_last_act_min: Number(config.lastActionMinutes),
             tc_te_api_key: String(config.teApiKey ?? ''),
-            tc_te_enabled: Boolean(config.teEnabled)
+            tc_te_enabled: Boolean(config.teEnabled),
+            tc_preferred_trader_ids: validatePreferredTraderIds(config.preferredTraderIds)
         };
 
         Object.entries(values).forEach(([key, value]) => setStoredValue(key, value));
@@ -503,6 +520,8 @@
 
         return {
             traders: mergeTraderSources(weav3rTraders, tornExchangeTraders),
+            bestObservedPrice: [...weav3rTraders, ...tornExchangeTraders]
+                .reduce((maximum, trader) => Math.max(maximum, trader.price), 0),
             errors
         };
     }
@@ -1025,6 +1044,16 @@
                         <span style="font-size:10px; color:#777; display:block; margin-top:2px;">TE vote_score is mapped into the rating pipeline so Min Rating &amp; Min Upvotes apply uniformly.</span>
                     </div>
                 </div>
+                <fieldset style="border:1px solid #333; margin:10px 0 0; padding:8px; min-width:0;">
+                    <legend>Preferred Weav3r traders</legend>
+                    <p style="font-size:10px; color:#aaa; margin:0 0 6px;">Enter up to three different Torn player IDs. Comparisons use loaded Weav3r offers and do not verify filters or live status.</p>
+                    <div style="display:flex; flex-wrap:wrap; gap:8px;">
+                        <label style="flex:1 1 120px; min-width:0;">Trader 1 ID <input type="text" inputmode="numeric" id="tc-st-preferred-1" style="width:100%; box-sizing:border-box;" /></label>
+                        <label style="flex:1 1 120px; min-width:0;">Trader 2 ID <input type="text" inputmode="numeric" id="tc-st-preferred-2" style="width:100%; box-sizing:border-box;" /></label>
+                        <label style="flex:1 1 120px; min-width:0;">Trader 3 ID <input type="text" inputmode="numeric" id="tc-st-preferred-3" style="width:100%; box-sizing:border-box;" /></label>
+                    </div>
+                    <span id="tc-st-preferred-error" role="status" aria-live="polite" style="color:#e05252; font-size:11px;"></span>
+                </fieldset>
                 <table aria-label="API key and data disclosure" style="width:100%; table-layout:fixed; border-collapse:collapse; margin-top:8px; font-size:11px; color:#ddd; line-height:1.4;">
                     <caption style="text-align:left; color:#ddd; font-weight:bold; padding:4px 0;">API key and data disclosure</caption>
                     <tbody>
@@ -1149,6 +1178,9 @@
         panel.querySelector('#tc-st-cfg-api-key').value = cfg.apiKey;
         panel.querySelector('#tc-st-cfg-te-key').value = cfg.teApiKey;
         panel.querySelector('#tc-st-cfg-action-min').value = cfg.lastActionMinutes;
+        [1, 2, 3].forEach((index) => {
+            panel.querySelector(`#tc-st-preferred-${index}`).value = cfg.preferredTraderIds[index - 1] ?? '';
+        });
         panel.querySelector('#tc-st-chk-te-enabled').checked = cfg.teEnabled;
         panel.querySelector('#tc-st-chk-active').checked = cfg.activeOnly;
         panel.querySelector('#rng-min-profit').value = cfg.minProfitPct;
@@ -1213,6 +1245,9 @@
  
         const teKeyInput = panel.querySelector('#tc-st-cfg-te-key');
         teKeyInput.addEventListener('change', saveCurrentConfig);
+
+        const preferredInputs = [1, 2, 3].map((index) => panel.querySelector(`#tc-st-preferred-${index}`));
+        preferredInputs.forEach((input) => input.addEventListener('change', saveCurrentConfig));
  
         const actionMinInput = panel.querySelector('#tc-st-cfg-action-min');
         actionMinInput.addEventListener('input', () => {
@@ -1226,6 +1261,15 @@
  
         function saveCurrentConfig() {
             let config;
+            let preferredTraderIds;
+            try {
+                preferredTraderIds = validatePreferredTraderIds(preferredInputs.map((input) => input.value));
+                panel.querySelector('#tc-st-preferred-error').textContent = '';
+            } catch (error) {
+                panel.querySelector('#tc-st-preferred-error').textContent = error.message;
+                reportStatus('Settings were not saved. Correct the preferred trader IDs.');
+                return;
+            }
             try {
                 config = {
                     apiKey: apiKeyInput.value.trim(),
@@ -1236,7 +1280,8 @@
                     minUpvotes: panel.querySelector('#rng-min-up').value,
                     consolidationBoost: panel.querySelector('#rng-cl-b').value,
                     activeOnly: chkActive.checked,
-                    lastActionMinutes: actionMinInput.value
+                    lastActionMinutes: actionMinInput.value,
+                    preferredTraderIds
                 };
                 saveConfig(config);
             } catch (error) {
@@ -1245,7 +1290,11 @@
                 return;
             }
 
-            const configChanged = Object.keys(config).some((key) => config[key] !== lastSavedConfig[key]);
+            const configChanged = Object.keys(config).some((key) => (
+                key === 'preferredTraderIds'
+                    ? JSON.stringify(config[key]) !== JSON.stringify(lastSavedConfig[key])
+                    : config[key] !== lastSavedConfig[key]
+            ));
             if (configChanged) {
                 invalidateCurrentAnalysis('Settings changed during analysis. Current results will be discarded.');
             }
@@ -1512,6 +1561,72 @@
         return badge;
     }
 
+    function createTradeLink(traderId) {
+        const tradeLink = document.createElement('a');
+        const tradeUrl = new URL('https://www.torn.com/trade.php');
+        tradeUrl.hash = `step=start&userID=${traderId}`;
+        tradeLink.href = tradeUrl.href;
+        tradeLink.target = '_blank';
+        tradeLink.rel = 'noopener noreferrer';
+        tradeLink.className = 'tc-st-btn tc-st-btn-action';
+        tradeLink.style.textDecoration = 'none';
+        tradeLink.textContent = 'Start Trade';
+        return tradeLink;
+    }
+
+    function renderPreferredTraders(items, traderMap, preferredTraderIds, cardsDeck) {
+        if (preferredTraderIds.length === 0) return;
+
+        const heading = document.createElement('h3');
+        heading.textContent = 'Preferred Weav3r traders';
+        cardsDeck.appendChild(heading);
+        const explanation = document.createElement('p');
+        explanation.textContent = 'Prices compare with the highest loaded offer per item, before filters. Preferred offers and live status are not verified; check before trading.';
+        cardsDeck.appendChild(explanation);
+
+        preferredTraderIds.forEach((traderId) => {
+            const card = document.createElement('div');
+            card.className = 'tc-st-trade-card';
+            const offers = items.map((item) => {
+                const result = weav3rResults.get(item.id);
+                const trader = result?.status === 'success'
+                    ? result.traders.filter((entry) => getTraderId(entry) === traderId)
+                        .reduce((best, entry) => !best || entry.price > best.price ? entry : best, null)
+                    : null;
+                return { item, result, trader };
+            });
+            const knownTrader = offers.find((offer) => offer.trader)?.trader;
+            const title = document.createElement('div');
+            title.style.cssText = 'display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; overflow-wrap:anywhere;';
+            const name = document.createElement('strong');
+            name.textContent = knownTrader ? `${getTraderName(knownTrader)} [${traderId}]` : `Trader #${traderId}`;
+            title.append(name, createTradeLink(traderId));
+            card.appendChild(title);
+
+            offers.forEach(({ item, result, trader }) => {
+                const row = document.createElement('p');
+                row.style.cssText = 'margin:6px 0; overflow-wrap:anywhere;';
+                if (!result) {
+                    row.textContent = `${item.name}: Weav3r offers not loaded.`;
+                } else if (result.status === 'error') {
+                    row.textContent = `${item.name}: Weav3r lookup failed: ${result.error}`;
+                } else if (!trader) {
+                    row.textContent = `${item.name}: No Weav3r offer found.`;
+                } else {
+                    const bestPrice = traderMap[item.id].bestObservedPrice;
+                    const difference = trader.price - bestPrice;
+                    const percentage = (difference / bestPrice) * 100;
+                    const sign = difference < 0 ? '-' : '+';
+                    row.textContent = `${formatNum(item.sellQty)}x ${item.name}: ${formatMoney(trader.price)} each; `
+                        + `${sign}${formatMoney(Math.abs(difference))} each (${sign}${formatMoney(Math.abs(difference * item.sellQty))} total, `
+                        + `${percentage.toFixed(1)}%) vs best loaded offer ${formatMoney(bestPrice)}.`;
+                }
+                card.appendChild(row);
+            });
+            cardsDeck.appendChild(card);
+        });
+    }
+
     function renderTradeCards(groupedTrades, unassignedItems, cardsDeck) {
         groupedTrades.forEach((trade, index) => {
             const trader = trade.trader;
@@ -1600,16 +1715,7 @@
             actions.appendChild(copyButton);
 
             if (traderId) {
-                const tradeLink = document.createElement('a');
-                const tradeUrl = new URL('https://www.torn.com/trade.php');
-                tradeUrl.hash = `step=start&userID=${traderId}`;
-                tradeLink.href = tradeUrl.href;
-                tradeLink.target = '_blank';
-                tradeLink.rel = 'noopener noreferrer';
-                tradeLink.className = 'tc-st-btn tc-st-btn-action';
-                tradeLink.style.textDecoration = 'none';
-                tradeLink.textContent = 'Start Trade';
-                actions.appendChild(tradeLink);
+                actions.appendChild(createTradeLink(traderId));
             }
 
             header.append(traderDetails, actions);
@@ -1722,6 +1828,7 @@
                 const prompt = document.createElement('p');
                 prompt.textContent = 'No marketplace listings are loaded. Use a Weav3r button for each item and, if enabled, load TornExchange listings in Settings.';
                 cardsDeck.appendChild(prompt);
+                renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck);
                 statusEl.textContent = Array.from(sourceErrors).join(' ');
                 return;
             }
@@ -1732,6 +1839,7 @@
             if (currentGeneration !== analysisGeneration) return;
 
             renderTradeCards(result.grouped, result.unassigned, cardsDeck);
+            renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck);
             if (result.grouped.length === 0) {
                 const emptyMessage = document.createElement('p');
                 emptyMessage.textContent = sourceErrors.size > 0

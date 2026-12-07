@@ -15,16 +15,17 @@ Torn City Smart Trader adds item selection and buyer-analysis controls to the To
 - Filter candidate traders by offer price, rating, upvotes, and recent activity.
 - Apply a configurable grouping bonus to favor consolidating items with the same trader.
 - Display grouped trade recommendations, totals, source badges, and unmatched items.
+- Compare offers from up to three preferred Weav3r traders and open a separate trade for each.
 - Copy item names and quantities or open Torn's native trade page for a recommended trader.
 - Save settings using userscript-manager storage, with a Torn PDA-compatible localStorage fallback.
 
-The Find Best Buyers action only analyzes marketplace data already loaded by the user; it does not fetch marketplace listings. The userscript currently targets `https://www.torn.com/item.php*` and is in [src/script.js](src/script.js). Third-party listing sources are Weav3r and TornExchange.
+The Find Best Buyers action only analyzes marketplace data already loaded by the user; it does not fetch marketplace listings. The userscript currently targets `https://www.torn.com/item.php*` and is in [src/smart-trader.user.js](src/smart-trader.user.js). Third-party listing sources are Weav3r and TornExchange.
 
 ## Install
 
 1. Install Tampermonkey or another compatible userscript manager.
 2. Create a new userscript in its dashboard.
-3. Copy the contents of [src/script.js](src/script.js) into the editor and save.
+3. Copy the contents of [src/smart-trader.user.js](src/smart-trader.user.js) into the editor and save.
 4. Open your Torn inventory page and use the Smart Trader panel.
 5. Add a Torn API key in Settings for API-based live travel checks. Add a TornExchange key only if you choose to enable that source. Marketplace lookups require a separate click in the relevant item or settings control.
 
@@ -38,8 +39,9 @@ The script requires the permissions listed in its metadata: cross-origin request
 - **Active in Torn** filters by known recent activity and checks current travel status through the Torn API. Unknown status is excluded rather than assumed active.
 - **Max Inactivity Window** sets the activity lookback period.
 - **Query TornExchange** enables or disables its optional listing source; use its separate load button to request listings.
+- **Preferred Weav3r traders** accepts up to three unique Torn player IDs. Load Weav3r offers for each selected item to compare their prices against the highest loaded offer from either source. Comparisons show per-item and quantity-adjusted differences, even when filters would exclude a trader. They do not verify live status or indicate that a trader is eligible, and missing or failed lookups are shown separately.
 
-Values are initially set in `src/script.js`; user changes are stored by the userscript manager when available, or in localStorage on Torn as a compatibility fallback.
+Values are initially set in `src/smart-trader.user.js`; user changes are stored by the userscript manager when available, or in localStorage on Torn as a compatibility fallback.
 
 ## Data and API disclosure
 
@@ -73,7 +75,7 @@ The script does not fetch or parse Torn profile HTML. Each Weav3r lookup is a se
 The repository has no external test dependencies. Check JavaScript syntax and run the focused Node tests with:
 
 ```powershell
-node --check src/script.js
+node --check src\smart-trader.user.js
 node --test tests\script.test.js
 ```
 

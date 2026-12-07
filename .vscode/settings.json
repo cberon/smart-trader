@@ -1,0 +1,15 @@
+{
+  "editor.formatOnSave": true,
+  "files.autoSave": "afterDelay",
+  "editor.defaultFormatter": "esbenp.prettier-vscode",
+  "chat.planAgent.defaultModel": "Auto (copilot)",
+  "chat.viewProgressBadge.enabled": true,
+  "chat.tools.compressOutput.enabled": true,
+  "chat.tools.terminal.outputCompaction": true,
+  "chat.agentFilesLocations": {
+    ".agents/agents": true
+  },
+  "chat.instructionsFilesLocations": {
+    ".agents/instructions": true
+  }
+}

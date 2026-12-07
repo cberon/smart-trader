@@ -1,0 +1,80 @@
+---
+title: Torn City Smart Trader
+description: A Torn inventory userscript for comparing buyer offers from Weav3r and TornExchange
+---
+
+## Overview
+
+Torn City Smart Trader adds item selection and buyer-analysis controls to the Torn inventory page. It compares available trader offers from Weav3r and, optionally, TornExchange, then groups selected items into recommended trades. It does not place listings or complete trades automatically.
+
+## Current features
+
+- Select inventory items and set quantities, including a MAX quantity control.
+- Request Weav3r offers explicitly, one selected item per click.
+- Optionally request TornExchange listings with a separate, user-triggered bulk load.
+- Filter candidate traders by offer price, rating, upvotes, and recent activity.
+- Apply a configurable grouping bonus to favor consolidating items with the same trader.
+- Display grouped trade recommendations, totals, source badges, and unmatched items.
+- Copy item names and quantities or open Torn's native trade page for a recommended trader.
+- Save settings using userscript-manager storage, with a Torn PDA-compatible localStorage fallback.
+
+The Find Best Buyers action only analyzes marketplace data already loaded by the user; it does not fetch marketplace listings. The userscript currently targets `https://www.torn.com/item.php*` and is in [src/script.js](src/script.js). Third-party listing sources are Weav3r and TornExchange.
+
+## Install
+
+1. Install Tampermonkey or another compatible userscript manager.
+2. Create a new userscript in its dashboard.
+3. Copy the contents of [src/script.js](src/script.js) into the editor and save.
+4. Open your Torn inventory page and use the Smart Trader panel.
+5. Add a Torn API key in Settings for API-based live travel checks. Add a TornExchange key only if you choose to enable that source. Marketplace lookups require a separate click in the relevant item or settings control.
+
+The script requires the permissions listed in its metadata: cross-origin requests, userscript storage, and injected styles. Review these permissions and the data disclosures below before entering API keys.
+
+## Settings
+
+- **Price Rating** sets the minimum offer as a percentage of the best observed offer.
+- **Min Rating** and **Min Upvotes** filter traders by marketplace feedback.
+- **Cluster Bonus** favors assigning more items to an already selected trader.
+- **Active in Torn** filters by known recent activity and checks current travel status through the Torn API. Unknown status is excluded rather than assumed active.
+- **Max Inactivity Window** sets the activity lookback period.
+- **Query TornExchange** enables or disables its optional listing source; use its separate load button to request listings.
+
+Values are initially set in `src/script.js`; user changes are stored by the userscript manager when available, or in localStorage on Torn as a compatibility fallback.
+
+## Data and API disclosure
+
+The current implementation uses these services:
+
+| Service      | Data or credential sent               | Purpose                                        | Trigger                                           |
+| ------------ | ------------------------------------- | ---------------------------------------------- | ------------------------------------------------- |
+| Torn API     | Trader ID and the user's Torn API key | Check a trader's live travel status            | User runs analysis with Active in Torn enabled    |
+| Weav3r       | One inventory item ID                 | Retrieve trader offers and marketplace ratings | User clicks that item's lookup button             |
+| TornExchange | User-provided API key when enabled    | Retrieve its bulk listing data                 | User clicks the separate TornExchange load button |
+
+Settings, including configured keys, are persisted in userscript-manager storage when available, with localStorage on Torn as a fallback. API keys are sent only to the service that uses each key; Torn's API contract and the current marketplace integrations use request URLs, so avoid sharing URLs or browser diagnostics that might contain credentials. Do not reuse sensitive credentials or share them with other users. Review each provider's current terms before use.
+
+| Disclosure field      | Current behavior                                                                                                                     |
+| --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
+| Data Storage          | Settings and keys are stored locally until cleared; marketplace listings are held in page memory                                     |
+| Data Sharing          | The named service owners receive request data: Torn API gets trader IDs and its key; Weav3r gets item IDs; TornExchange gets its key |
+| Purpose of Use        | Other: check travel status, compare offers, and help the player prepare a trade                                                      |
+| Key Storage & Sharing | Keys are stored locally and sent in request URLs only to their named service; not shared with other users                            |
+| Key Access Level      | Use a Torn API key with Public access; TornExchange key requirements are set by that provider                                        |
+
+## Torn compliance status
+
+> [!WARNING]
+> This request flow avoids fetching Torn HTML and does not make marketplace requests from Find Best Buyers. It does not establish Torn approval or guarantee that third-party marketplace data exchange is permitted. Check the current Torn rules and obtain any required manual review before distributing, publishing, or using the script.
+
+The script does not fetch or parse Torn profile HTML. Each Weav3r lookup is a separate user action for one item; TornExchange is an optional separate bulk request. Live status uses the Torn API and unknown status fails closed. Review the [repository agent instructions](AGENTS.md) and applicable skill files before changing or releasing the script.
+
+## Development and verification
+
+The repository has no external test dependencies. Check JavaScript syntax and run the focused Node tests with:
+
+```powershell
+node --check src/script.js
+node --test tests\script.test.js
+```
+
+Then test manually on the Torn inventory page with a userscript manager. Verify inventory selection and quantity controls, settings persistence in Tampermonkey and Torn PDA, one-item Weav3r lookups, the separate TornExchange load, request failures versus valid no-match results, and layout at 360px width. Inspect browser console diagnostics without exposing API keys. Do not commit real API keys to the repository.

@@ -1,0 +1,26 @@
+{
+  "skills": {
+    "ai-sdk": {
+      "commit": "768cd3ac4d4940cfe989a32d48dd3701d2ab835e",
+      "computedHash": "b335eedb778b7e58ac3387a2b2d852a0ae3f723352fbc25169da7eeea7ab06ed",
+      "skillPath": "skills/ai-sdk/SKILL.md",
+      "source": "vercel/ai",
+      "sourceType": "github"
+    },
+    "migrate-ai-sdk-v6-to-v7": {
+      "commit": "768cd3ac4d4940cfe989a32d48dd3701d2ab835e",
+      "computedHash": "1b2e1de680feb538876987eaa8bbbb137c697a6eb841e38f8bd0d6a7dd5b19d3",
+      "skillPath": "skills/migrate-ai-sdk-v6-to-v7/SKILL.md",
+      "source": "vercel/ai",
+      "sourceType": "github"
+    },
+    "tampermonkey": {
+      "commit": "dd64e8caa48a83393ff63359df6543a0ecbfc38e",
+      "computedHash": "55939edb9bae4203ccb2a4d6c8eafecf089999d306fca594295109e70f272495",
+      "skillPath": "plugins/tampermonkey/skills/tampermonkey/SKILL.md",
+      "source": "henkisdabro/wookstar-claude-plugins",
+      "sourceType": "github"
+    }
+  },
+  "version": 2
+}

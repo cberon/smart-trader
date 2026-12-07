@@ -1649,6 +1649,32 @@
         return pending.note;
     }
 
+    function createCopyButton(label, getText, successMessage) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'tc-st-btn';
+        button.textContent = label;
+        button.addEventListener('click', async () => {
+            try {
+                if (!navigator.clipboard?.writeText) {
+                    throw new Error('Clipboard access is unavailable in this browser.');
+                }
+                await navigator.clipboard.writeText(getText());
+                button.textContent = 'Copied';
+                reportStatus(successMessage);
+            } catch (error) {
+                reportStatus(`Could not copy: ${error.message}`);
+            }
+        });
+        return button;
+    }
+
+    function createCopyNoteButton(note) {
+        const button = createCopyButton('Copy Note', () => note, 'Trade description copied.');
+        button.title = `Copy the trade description: ${note}`;
+        return button;
+    }
+
     function createTradeLink(traderId, note = '') {
         const tradeLink = document.createElement('a');
         const tradeUrl = new URL('https://www.torn.com/trade.php');
@@ -1708,7 +1734,11 @@
                     .filter((offer) => offer.trader)
                     .map((offer) => ({ quantity: offer.item.sellQty, name: offer.item.name, unitPrice: offer.trader.price }))
             );
-            title.append(name, createTradeLink(traderId, tradeNote));
+            const titleActions = document.createElement('div');
+            titleActions.style.cssText = 'display:flex; flex-wrap:wrap; gap:6px;';
+            if (tradeNote) titleActions.appendChild(createCopyNoteButton(tradeNote));
+            titleActions.appendChild(createTradeLink(traderId, tradeNote));
+            title.append(name, titleActions);
             card.appendChild(title);
 
             offers.forEach(({ item, result, trader }) => {
@@ -1803,35 +1833,23 @@
 
             const actions = document.createElement('div');
             actions.style.cssText = 'display:flex; flex-wrap:wrap; gap:6px;';
-            const copyButton = document.createElement('button');
-            copyButton.type = 'button';
-            copyButton.className = 'tc-st-btn';
-            copyButton.textContent = 'Copy Items';
-            copyButton.addEventListener('click', async () => {
-                const copyText = trade.items.map((entry) => `${formatNum(entry.item.sellQty)}x ${entry.item.name}`).join(', ');
-                try {
-                    if (!navigator.clipboard?.writeText) {
-                        throw new Error('Clipboard access is unavailable in this browser.');
-                    }
-                    await navigator.clipboard.writeText(copyText);
-                    copyButton.textContent = 'Copied';
-                    reportStatus('Trade item names and quantities copied.');
-                } catch (error) {
-                    reportStatus(`Could not copy trade items: ${error.message}`);
-                }
-            });
-            actions.appendChild(copyButton);
+            actions.appendChild(
+                createCopyButton(
+                    'Copy Items',
+                    () => trade.items.map((entry) => `${formatNum(entry.item.sellQty)}x ${entry.item.name}`).join(', '),
+                    'Trade item names and quantities copied.'
+                )
+            );
 
-            if (traderId) {
-                const tradeNote = buildTradeNote(
-                    trade.items.map((entry) => ({
-                        quantity: entry.item.sellQty,
-                        name: entry.item.name,
-                        unitPrice: entry.unitPrice
-                    }))
-                );
-                actions.appendChild(createTradeLink(traderId, tradeNote));
-            }
+            const tradeNote = buildTradeNote(
+                trade.items.map((entry) => ({
+                    quantity: entry.item.sellQty,
+                    name: entry.item.name,
+                    unitPrice: entry.unitPrice
+                }))
+            );
+            if (tradeNote) actions.appendChild(createCopyNoteButton(tradeNote));
+            if (traderId) actions.appendChild(createTradeLink(traderId, tradeNote));
 
             header.append(traderDetails, actions);
             card.appendChild(header);

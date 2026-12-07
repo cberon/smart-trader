@@ -22,7 +22,7 @@ Torn City Smart Trader adds item selection and buyer-analysis controls to the To
 
 The Find Best Buyers action only analyzes marketplace data already loaded by the user; it does not fetch marketplace listings. The userscript targets `https://www.torn.com/item.php*` and, for the description prefill only, `https://www.torn.com/trade.php*`. It is in [src/smart-trader.user.js](src/smart-trader.user.js). Third-party listing sources are Weav3r and TornExchange.
 
-Clicking **Start Trade** stores the trade description locally for that trader. The trade page uses it once and then deletes it, and an unused description expires after 10 minutes. If the description field is not found within 30 seconds, nothing is filled.
+Clicking **Start Trade** stores the trade description locally for that trader. The trade page uses it once and then deletes it, and an unused description expires after 10 minutes. If the description field is not found within 30 seconds, nothing is filled. Use **Copy Note** on a trade card to copy the same description to the clipboard and paste it yourself.
 
 ## Install
 

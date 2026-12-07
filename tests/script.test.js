@@ -25,6 +25,9 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         getRowItemName,
         renderPreferredTraders,
         runBuyerAnalysis,
+        buildTradeNote,
+        takePendingTradeNote,
+        getTradeStartTarget,
         selectedItems,
         weav3rResults
     };
@@ -729,4 +732,45 @@ test('analysis shows preferred links and missing-data status when no listings ar
 
     assert.match(cardsDeck.children[3].children[1].textContent, /Weav3r offers not loaded/);
     assert.match(cardsDeck.children[3].children[0].children[1].href, /userID=123/);
+});
+
+test('trade note matches the Torn trade description format', () => {
+    const { api } = createHarness();
+    assert.equal(
+        api.buildTradeNote([{ quantity: 16, name: 'Ceibo Flower', unitPrice: 30688 }]),
+        '16x Ceibo Flower: $30,688 each | $491,008'
+    );
+    assert.equal(
+        api.buildTradeNote([
+            { quantity: 2, name: 'Xanax', unitPrice: 830000 },
+            { quantity: 0, name: 'Skipped', unitPrice: 1 },
+            { quantity: 3, name: 'Bad Price', unitPrice: NaN },
+            { quantity: 1, name: 'Feathery Hotel Coupon', unitPrice: 12500000 }
+        ]),
+        '2x Xanax: $830,000 each | $1,660,000; 1x Feathery Hotel Coupon: $12,500,000 each | $12,500,000'
+    );
+});
+
+test('pending trade note is single-use and limited to the matching trader and lifetime', () => {
+    const key = 'tc_smart_trader_pendingTradeNote';
+    const createdAt = 1_000_000;
+    const pending = JSON.stringify({ traderId: '123', note: '1x Xanax: $1 each | $1', createdAt });
+
+    const mismatch = createHarness({ [key]: pending });
+    assert.equal(mismatch.api.takePendingTradeNote(456, createdAt + 1000), '');
+
+    const expired = createHarness({ [key]: pending });
+    assert.equal(expired.api.takePendingTradeNote(123, createdAt + 11 * 60 * 1000), '');
+
+    const valid = createHarness({ [key]: pending });
+    assert.equal(valid.api.takePendingTradeNote(123, createdAt + 1000), '1x Xanax: $1 each | $1');
+    assert.equal(valid.api.takePendingTradeNote(123, createdAt + 2000), '', 'note is cleared after use');
+});
+
+test('trade start target reads the trader only from the start step', () => {
+    const { api } = createHarness();
+    assert.equal(api.getTradeStartTarget({ hash: '#step=start&userID=2087524', search: '' }), 2087524);
+    assert.equal(api.getTradeStartTarget({ hash: '', search: '?step=start&userID=12' }), 12);
+    assert.equal(api.getTradeStartTarget({ hash: '#step=view&ID=99', search: '' }), null);
+    assert.equal(api.getTradeStartTarget({ hash: '#step=start&userID=abc', search: '' }), null);
 });

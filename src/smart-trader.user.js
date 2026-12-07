@@ -1,11 +1,12 @@
 // ==UserScript==
 // @name         Torn City - Smart Trader
 // @namespace    https://torn.com/
-// @version      5.7.0
+// @version      5.8.0
 // @description  Compare manually loaded marketplace offers and prepare item trade recommendations on Torn.
 // @author       MegaDongMan
 // @license      MIT
 // @match        https://www.torn.com/item.php*
+// @match        https://www.torn.com/trade.php*
 // @noframes
 // @connect      api.torn.com
 // @connect      weav3r.dev
@@ -43,6 +44,9 @@
     const TORN_STATUS_ANALYSIS_DEADLINE_MS = 15 * 1000;
     const REQUEST_TIMEOUT_MS = 5000;
     const TE_BULK_CACHE_TTL_MS = 5 * 60 * 1000;
+    const PENDING_TRADE_NOTE_KEY = 'pendingTradeNote';
+    const PENDING_TRADE_NOTE_TTL_MS = 10 * 60 * 1000;
+    const TRADE_DESCRIPTION_WAIT_MS = 30 * 1000;
 
     const selectedItems = new Map();
     const weav3rResults = new Map();
@@ -1608,7 +1612,44 @@
         return badge;
     }
 
-    function createTradeLink(traderId) {
+    function buildTradeNote(entries) {
+        return entries
+            .filter((entry) => entry.quantity > 0 && Number.isFinite(entry.unitPrice))
+            .map(
+                (entry) =>
+                    `${formatNum(entry.quantity)}x ${entry.name}: ${formatMoney(entry.unitPrice)} each | ${formatMoney(entry.quantity * entry.unitPrice)}`
+            )
+            .join('; ');
+    }
+
+    function savePendingTradeNote(traderId, note) {
+        if (!note) return;
+        try {
+            setStoredValue(PENDING_TRADE_NOTE_KEY, { traderId: String(traderId), note, createdAt: Date.now() });
+        } catch (error) {
+            reportStatus(`Could not save the trade description: ${error.message}`);
+        }
+    }
+
+    function takePendingTradeNote(traderId, now = Date.now()) {
+        let pending;
+        try {
+            pending = getStoredValue(PENDING_TRADE_NOTE_KEY, null);
+        } catch {
+            return '';
+        }
+        if (!pending || typeof pending.note !== 'string' || !Number.isFinite(pending.createdAt)) return '';
+        if (now - pending.createdAt > PENDING_TRADE_NOTE_TTL_MS || pending.traderId !== String(traderId)) return '';
+
+        try {
+            setStoredValue(PENDING_TRADE_NOTE_KEY, null);
+        } catch {
+            console.warn('[Smart Trader] Could not clear the pending trade description.');
+        }
+        return pending.note;
+    }
+
+    function createTradeLink(traderId, note = '') {
         const tradeLink = document.createElement('a');
         const tradeUrl = new URL('https://www.torn.com/trade.php');
         tradeUrl.hash = `step=start&userID=${traderId}`;
@@ -1620,6 +1661,10 @@
         tradeLink.style.flexShrink = '0';
         tradeLink.style.whiteSpace = 'nowrap';
         tradeLink.textContent = 'Start Trade';
+        if (note) {
+            tradeLink.title = `Opens the trade page with this description prefilled: ${note}`;
+            tradeLink.addEventListener('click', () => savePendingTradeNote(traderId, note));
+        }
         return tradeLink;
     }
 
@@ -1658,7 +1703,12 @@
             const name = document.createElement('strong');
             name.style.cssText = 'flex:1 1 140px; min-width:0; overflow-wrap:anywhere;';
             name.textContent = knownTrader ? `${getTraderName(knownTrader)} [${traderId}]` : `Trader #${traderId}`;
-            title.append(name, createTradeLink(traderId));
+            const tradeNote = buildTradeNote(
+                offers
+                    .filter((offer) => offer.trader)
+                    .map((offer) => ({ quantity: offer.item.sellQty, name: offer.item.name, unitPrice: offer.trader.price }))
+            );
+            title.append(name, createTradeLink(traderId, tradeNote));
             card.appendChild(title);
 
             offers.forEach(({ item, result, trader }) => {
@@ -1773,7 +1823,14 @@
             actions.appendChild(copyButton);
 
             if (traderId) {
-                actions.appendChild(createTradeLink(traderId));
+                const tradeNote = buildTradeNote(
+                    trade.items.map((entry) => ({
+                        quantity: entry.item.sellQty,
+                        name: entry.item.name,
+                        unitPrice: entry.unitPrice
+                    }))
+                );
+                actions.appendChild(createTradeLink(traderId, tradeNote));
             }
 
             header.append(traderDetails, actions);
@@ -1935,9 +1992,73 @@
     }
 
     // ==========================================
+    // TRADE PAGE DESCRIPTION PREFILL
+    // ==========================================
+    function getTradeStartTarget(locationLike) {
+        const hashParams = new URLSearchParams(String(locationLike.hash || '').replace(/^#\/?/, ''));
+        const searchParams = new URLSearchParams(String(locationLike.search || ''));
+        const step = hashParams.get('step') ?? searchParams.get('step');
+        if (step !== 'start') return null;
+        return toPositiveId(hashParams.get('userID') ?? searchParams.get('userID'));
+    }
+
+    function findTradeDescriptionInput(root) {
+        // Torn's trade_initiate.js reads the description from `.init-trade .inputs textarea`.
+        const selectors = ['.init-trade .inputs textarea', '.init-trade textarea'];
+        for (const selector of selectors) {
+            const input = root.querySelector(selector);
+            if (input && !input.disabled && !input.readOnly && input.type !== 'hidden') return input;
+        }
+        return null;
+    }
+
+    function fillTradeDescription(input, note) {
+        if (input.value) return false;
+        const value = input.maxLength > 0 ? note.slice(0, input.maxLength) : note;
+        const prototype = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+        const valueSetter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
+        if (valueSetter) {
+            valueSetter.call(input, value);
+        } else {
+            input.value = value;
+        }
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new Event('change', { bubbles: true }));
+        // Torn enables its submit button from a keyup handler; this only updates local UI state.
+        input.dispatchEvent(new KeyboardEvent('keyup', { bubbles: true }));
+        return true;
+    }
+
+    function initTradePagePrefill() {
+        const traderId = getTradeStartTarget(location);
+        if (!traderId) return;
+        const note = takePendingTradeNote(traderId);
+        if (!note) return;
+
+        const tryFill = () => {
+            const input = findTradeDescriptionInput(document);
+            if (!input) return false;
+            fillTradeDescription(input, note);
+            return true;
+        };
+        if (tryFill()) return;
+
+        const observer = new MutationObserver(() => {
+            if (tryFill()) observer.disconnect();
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+        setTimeout(() => observer.disconnect(), TRADE_DESCRIPTION_WAIT_MS);
+    }
+
+    // ==========================================
     // INITIALIZATION & OBSERVER
     // ==========================================
     function init() {
+        if (location.pathname === '/trade.php') {
+            initTradePagePrefill();
+            return;
+        }
+
         injectStyles();
         injectTopPanel();
         injectRowControls();

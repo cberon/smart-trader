@@ -17,9 +17,12 @@ Torn City Smart Trader adds item selection and buyer-analysis controls to the To
 - Display grouped trade recommendations, totals, source badges, and unmatched items.
 - Compare offers from up to three preferred Weav3r traders and open a separate trade for each.
 - Copy item names and quantities or open Torn's native trade page for a recommended trader.
+- Prefill the trade description on Torn's start-trade page when you click **Start Trade**, for example `16x Ceibo Flower: $30,688 each | $491,008`. The description is only typed into the field; you still review and submit the trade yourself.
 - Save settings using userscript-manager storage, with a Torn PDA-compatible localStorage fallback.
 
-The Find Best Buyers action only analyzes marketplace data already loaded by the user; it does not fetch marketplace listings. The userscript currently targets `https://www.torn.com/item.php*` and is in [src/smart-trader.user.js](src/smart-trader.user.js). Third-party listing sources are Weav3r and TornExchange.
+The Find Best Buyers action only analyzes marketplace data already loaded by the user; it does not fetch marketplace listings. The userscript targets `https://www.torn.com/item.php*` and, for the description prefill only, `https://www.torn.com/trade.php*`. It is in [src/smart-trader.user.js](src/smart-trader.user.js). Third-party listing sources are Weav3r and TornExchange.
+
+Clicking **Start Trade** stores the trade description locally for that trader. The trade page uses it once and then deletes it, and an unused description expires after 10 minutes. If the description field is not found within 30 seconds, nothing is filled.
 
 ## Install
 

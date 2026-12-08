@@ -22,6 +22,10 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         saveConfig,
         validatePreferredTraderIds,
         getItemTraders,
+        mergeTraderSources,
+        getTornExchangeTraders,
+        normalizeTrader,
+        isFreshMarketplaceResult,
         getRowItemName,
         renderPreferredTraders,
         runBuyerAnalysis,
@@ -41,6 +45,13 @@ const testHook = `    globalThis.__smartTraderTestApi = {
 `;
 
 assert.ok(source.includes(hookMarker), 'userscript initialization marker should exist');
+
+test('settings explain unknown TornExchange reputation and the consolidation-only bonus', () => {
+    assert.match(source, /TornExchange vote counts are unavailable, so its offers cannot pass positive reputation thresholds/);
+    assert.match(source, /TornExchange: vote counts unavailable/);
+    assert.doesNotMatch(source, /vote_score (?:is mapped|&gt; 0 = 100%)/);
+    assert.match(source, /boost applies only to the separate consolidation comparison/);
+});
 
 class FakeEvent {
     constructor(type, init = {}) {
@@ -105,6 +116,8 @@ function createHarness(storageEntries = {}, elements = {}) {
     const window = {};
     window.top = window;
     window.self = window;
+    const timers = new Map();
+    let nextTimerId = 0;
 
     const context = {
         console: {
@@ -129,6 +142,15 @@ function createHarness(storageEntries = {}, elements = {}) {
         HTMLTextAreaElement: FakeTextControl,
         navigator: { clipboard: { writeText: async (text) => clipboardWrites.push(text) } },
         clipboardWrites,
+        timers,
+        setTimeout(callback, delay) {
+            const id = (nextTimerId += 1);
+            timers.set(id, { callback, delay });
+            return id;
+        },
+        clearTimeout(id) {
+            timers.delete(id);
+        },
         window
     };
     const instrumentedSource = source.replace(hookMarker, `${testHook}${hookMarker}`);
@@ -197,6 +219,16 @@ test('Torn status failures remain unknown and are not cached across analyses', a
     assert.equal(first.state, 'unknown');
     assert.equal(second.state, 'unknown');
     assert.equal(requestCount, 2);
+});
+
+test('unrecognized Torn status fails closed instead of treating a trader as present', async () => {
+    const { api, context } = createHarness();
+    context.GM_xmlhttpRequest = (options) =>
+        options.onload({ status: 200, responseText: JSON.stringify({ status: { state: 'Unexpected' } }) });
+
+    const result = await api.verifyTraderLiveStatus(123, '1234567890abcdef', new Map());
+    assert.equal(result.state, 'unknown');
+    assert.match(result.error, /valid player status/);
 });
 
 test('missing Torn API key does not trigger a request', async () => {
@@ -360,7 +392,7 @@ test('Weav3r lookup normalizes trader identifiers, prices, and ratings', async (
         });
     };
 
-    const traders = await api.fetchWeav3rTraders(42);
+    const { traders } = await api.fetchWeav3rTraders(42);
 
     assert.equal(traders.length, 1);
     assert.equal(traders[0].player_id, 123);
@@ -569,8 +601,8 @@ test('a loaded Weav3r offer produces a trade recommendation without another mark
 
     assert.equal(requestCount, 1);
     assert.match(lookupStatus.textContent, /1 Weav3r offer/);
-    assert.match(analysisStatus.textContent, /1 trade\(s\) recommended.*\$300/);
-    const card = cardsDeck.children[0];
+    assert.match(analysisStatus.textContent, /1 full-basket buyer.*\$300/);
+    const card = cardsDeck.children.find((child) => child.className === 'tc-st-trade-card');
     assert.equal(
         card.children[0].children[1].children.find((child) => child.href).href,
         'https://www.torn.com/trade.php#step=start&userID=123'
@@ -663,12 +695,13 @@ test('preferred comparisons use Weav3r prices and highest loaded offer without f
     };
     api.weav3rResults.set(42, {
         status: 'success',
+        timestamp: Date.now(),
         traders: [
             { player_id: 123, player_name: '<Trader>', price: 90 },
             { player_id: 999, player_name: 'Other', price: 100 }
         ]
     });
-    api.weav3rResults.set(43, { status: 'success', traders: [] });
+    api.weav3rResults.set(43, { status: 'success', traders: [], timestamp: Date.now() });
     api.weav3rResults.set(44, { status: 'error', error: 'Network error' });
     const traderMap = { 42: { bestObservedPrice: 100 } };
 
@@ -710,7 +743,7 @@ test('Weav3r pricelist keeps the highest positive buy price per item and skips s
 
     assert.deepEqual(urls, ['https://weav3r.dev/api/pricelist/2438756']);
     assert.equal(prices.size, 1);
-    assert.equal(prices.get(200), 23332);
+    assert.equal(prices.get(200).price, 23332);
 });
 
 test('Weav3r pricelist rejects invalid trader IDs and non-list responses', async () => {
@@ -742,7 +775,7 @@ test('loading a preferred pricelist sends one request and stores success or erro
     assert.equal(requestCount, 1);
     assert.equal(button.disabled, false);
     assert.equal(api.preferredPricelists.get(123).status, 'success');
-    assert.equal(api.preferredPricelists.get(123).prices.get(200), 100);
+    assert.equal(api.preferredPricelists.get(123).prices.get(200).price, 100);
 
     respond = (options) => options.onload({ status: 500, responseText: '' });
     await api.loadPreferredPricelist(123, button);
@@ -760,9 +793,13 @@ test('preferred card falls back to the loaded pricelist when the item lookup omi
         { id: 200, name: 'Opium', sellQty: 2 },
         { id: 201, name: 'Other', sellQty: 1 }
     ];
-    api.weav3rResults.set(200, { status: 'success', traders: [{ player_id: 999, player_name: 'Best', price: 24000 }] });
-    api.weav3rResults.set(201, { status: 'success', traders: [] });
-    api.preferredPricelists.set(2438756, { status: 'success', prices: new Map([[200, 23332]]), timestamp: 1 });
+    api.weav3rResults.set(200, {
+        status: 'success',
+        traders: [{ player_id: 999, player_name: 'Best', price: 24000 }],
+        timestamp: Date.now()
+    });
+    api.weav3rResults.set(201, { status: 'success', traders: [], timestamp: Date.now() });
+    api.preferredPricelists.set(2438756, { status: 'success', prices: new Map([[200, { price: 23332 }]]), timestamp: Date.now() });
     const card = makeElement();
 
     api.fillPreferredTraderCard(card, 2438756, items, { 200: { bestObservedPrice: 24000 } });
@@ -777,7 +814,7 @@ test('preferred card falls back to the loaded pricelist when the item lookup omi
 
 test('preferred card shows a pricelist price without a delta when no other offer is loaded', () => {
     const { api } = createHarness();
-    api.preferredPricelists.set(123, { status: 'success', prices: new Map([[200, 500]]), timestamp: 1 });
+    api.preferredPricelists.set(123, { status: 'success', prices: new Map([[200, { price: 500 }]]), timestamp: Date.now() });
     const card = makeElement();
 
     api.fillPreferredTraderCard(card, 123, [{ id: 200, name: 'Opium', sellQty: 1 }], {});
@@ -799,6 +836,7 @@ test('preferred comparison benchmark includes offers from the same trader on bot
     );
     api.weav3rResults.set(42, {
         status: 'success',
+        timestamp: Date.now(),
         traders: [{ player_id: 123, player_name: 'Trader', price: 90 }]
     });
     context.GM_xmlhttpRequest = (options) =>
@@ -811,7 +849,7 @@ test('preferred comparison benchmark includes offers from the same trader on bot
         });
     await api.loadTornExchangeListingsFromButton();
     const itemData = api.getItemTraders(42, { teEnabled: true, teApiKey: 'te-key' });
-    assert.equal(itemData.traders.length, 1);
+    assert.equal(itemData.traders.length, 2);
     assert.equal(itemData.bestObservedPrice, 110);
 });
 
@@ -832,6 +870,7 @@ test('analysis shows preferred offers even when no traders pass the filters', as
     api.selectedItems.set(42, { id: 42, name: 'Test item', sellQty: 2 });
     api.weav3rResults.set(42, {
         status: 'success',
+        timestamp: Date.now(),
         traders: [
             {
                 player_id: 123,
@@ -851,7 +890,7 @@ test('analysis shows preferred offers even when no traders pass the filters', as
     assert.equal(requestCount, 0);
     const card = cardsDeck.children.find((child) => child.className === 'tc-st-trade-card');
     assert.match(card.children[1].textContent, /\$90 each; \+\$0 each/);
-    assert.match(cardsDeck.children[0].textContent, /No buyers matched/);
+    assert.match(cardsDeck.children[0].textContent, /No recommendations from the loaded sources/);
 });
 
 test('analysis shows preferred links and missing-data status when no listings are loaded', async () => {
@@ -871,8 +910,9 @@ test('analysis shows preferred links and missing-data status when no listings ar
 
     await api.runBuyerAnalysis();
 
-    assert.match(cardsDeck.children[3].children[1].textContent, /Weav3r offers not loaded/);
-    assert.match(cardsDeck.children[3].children[0].children[1].children[0].href, /userID=123/);
+    const card = cardsDeck.children.find((child) => child.className === 'tc-st-trade-card');
+    assert.match(card.children[1].textContent, /Weav3r offers not loaded/);
+    assert.match(card.children[0].children[1].children[0].href, /userID=123/);
 });
 
 test('trade note matches the Torn trade description format', () => {
@@ -889,6 +929,453 @@ test('trade note matches the Torn trade description format', () => {
             { quantity: 1, name: 'Feathery Hotel Coupon', unitPrice: 12500000 }
         ]),
         '2x Xanax: $830,000 each | $1,660,000; 1x Feathery Hotel Coupon: $12,500,000 each | $12,500,000'
+    );
+});
+
+test('full baskets lead by real payout while per-item and consolidation results stay distinct and deterministic', async () => {
+    const { api } = createHarness();
+    const offer = (id, price, name = 'Shared name') => ({
+        player_id: id,
+        player_name: name,
+        price,
+        rating: { upvotes: 20, downvotes: 0, total: 20 },
+        source: 'weav3r'
+    });
+    const items = [
+        { id: 42, name: 'A', sellQty: 2 },
+        { id: 43, name: 'B', sellQty: 3 }
+    ];
+    const map = {
+        42: { traders: [offer(1, 100), offer(2, 90), offer(3, 90)] },
+        43: { traders: [offer(1, 99), offer(2, 105), offer(3, 105)] }
+    };
+    const config = { activeOnly: false, minProfitPct: 90, minRatingPct: 90, minUpvotes: 10, consolidationBoost: 10 };
+    const result = await api.groupTradesAsync(items, map, config);
+    const reversed = await api.groupTradesAsync([...items].reverse(), map, config);
+    assert.equal(result.baskets[0].trader.player_id, 1);
+    assert.equal(result.baskets[0].total, 497);
+    assert.equal(result.baskets[1].trader.player_id, 2, 'equal totals break ties by player ID');
+    assert.equal(result.perItemTotal, 515);
+    assert.equal(result.grouped[0].total, 497);
+    assert.deepEqual(JSON.parse(JSON.stringify(result)), JSON.parse(JSON.stringify(reversed)));
+
+    const filtered = await api.groupTradesAsync(items, map, { ...config, minProfitPct: 99 });
+    assert.equal(filtered.baskets.length, 0, 'full basket ranking must not bypass the item price filter');
+    assert.equal(filtered.partialBaskets.length, 3);
+    assert.equal(filtered.perItemTotal, 515);
+});
+
+test('source observations remain distinct and only independently eligible quotes can win', async () => {
+    const { api } = createHarness();
+    const good = api.normalizeTrader({ player_id: 1, player_name: 'Same', price: 90, rating: { upvotes: 20, total: 20 } }, 'weav3r');
+    const higher = api.getTornExchangeTraders({ 42: { traders: [{ trader_id: 1, trader: 'Same', price: 110, vote_score: 20 }] } }, 42)[0];
+    const other = { ...good, player_id: 2 };
+    const missingId = { ...good, player_id: null, price: 120 };
+    const traders = api.mergeTraderSources([good, other, missingId], [higher]);
+    assert.equal(traders.length, 4);
+    assert.equal(higher.rating.upvotes, 0, 'net score is not an upvote count');
+    assert.equal(higher.reputationKnown, false);
+    const config = { activeOnly: false, minProfitPct: 0, minRatingPct: 90, minUpvotes: 10, consolidationBoost: 0 };
+    const result = await api.groupTradesAsync([{ id: 42, name: 'A', sellQty: 1 }], { 42: { traders } }, config);
+    assert.equal(result.baskets.length, 2, 'same display name must not collapse distinct player IDs');
+    assert.equal(result.perItemTotal, 90, 'higher quote cannot borrow the other source reputation');
+    const unfiltered = await api.groupTradesAsync(
+        [{ id: 42, name: 'A', sellQty: 1 }],
+        { 42: { traders } },
+        { ...config, minUpvotes: 0, minRatingPct: 0 }
+    );
+    assert.equal(unfiltered.perItemTotal, 110);
+    assert.equal(unfiltered.baskets[0].items[0].trader.source, 'tornexchange');
+    assert.match(result.statusErrors.join(' '), /vote counts/);
+    assert.match(result.statusErrors.join(' '), /no valid Torn player ID/);
+});
+
+test('stored filter settings allow explicit TornExchange eligibility without weakening active filters', async () => {
+    const { api } = createHarness();
+    const defaults = api.getConfig();
+    const trader = api.getTornExchangeTraders({ 42: { traders: [{ trader_id: 1, price: 110, vote_score: 20 }] } }, 42)[0];
+    const items = [{ id: 42, name: 'A', sellQty: 1 }];
+    const map = { 42: { traders: [trader] } };
+    const settings = { ...defaults, minRatingPct: '0', minUpvotes: '0', activeOnly: false };
+
+    assert.ok(defaults.minRatingPct > 0);
+    assert.ok(defaults.minUpvotes > 0);
+    assert.equal(defaults.activeOnly, true);
+    assert.match(source, /id="rng-min-rating" min="0" max="100"/);
+    api.saveConfig(settings);
+    const stored = api.getConfig();
+    assert.equal(stored.minRatingPct, 0);
+    assert.equal((await api.groupTradesAsync(items, map, stored)).perItemTotal, 110);
+
+    for (const filter of [{ minRatingPct: '1' }, { minUpvotes: '1' }, { activeOnly: true }]) {
+        api.saveConfig({ ...settings, ...filter });
+        const result = await api.groupTradesAsync(items, map, api.getConfig());
+        assert.equal(result.baskets.length, 0);
+    }
+});
+
+test('incomplete reputation cannot fabricate an eligible rating', async () => {
+    const { api } = createHarness();
+    const incomplete = api.normalizeTrader({ player_id: 1, price: 110, rating: { upvotes: 20 } }, 'weav3r');
+    const invalidTotal = api.normalizeTrader({ player_id: 2, price: 105, rating: { upvotes: 20, total: 0 } }, 'weav3r');
+    const complete = api.normalizeTrader({ player_id: 3, price: 100, rating: { upvotes: 20, total: 20 } }, 'weav3r');
+    const config = { activeOnly: false, minProfitPct: 0, minRatingPct: 90, minUpvotes: 10, consolidationBoost: 0 };
+    const result = await api.groupTradesAsync(
+        [{ id: 42, name: 'A', sellQty: 1 }],
+        { 42: { traders: [incomplete, invalidTotal, complete] } },
+        config
+    );
+
+    assert.equal(incomplete.reputationKnown, false);
+    assert.equal(invalidTotal.reputationKnown, false);
+    assert.equal(result.baskets.length, 1);
+    assert.equal(result.baskets[0].trader.player_id, 3);
+    assert.match(result.statusErrors.join(' '), /vote counts/);
+});
+
+test('item results preserve provider metadata and distinguish truncation from an empty success', async () => {
+    const { api, context } = createHarness();
+    context.GM_xmlhttpRequest = (options) =>
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify({
+                item_id: 42,
+                total_count: 7,
+                generated_at: Math.floor(Date.now() / 1000),
+                traders: [{ player_id: 123, price: 100, sponsored: 1, pricelist_updated: 1700000000 }]
+            })
+        });
+    await api.loadWeav3rForItem(42, 'A', makeElement(), makeElement());
+    const data = api.getItemTraders(42, {});
+    assert.equal(data.traders[0].sponsored, true);
+    assert.equal(data.traders[0].pricelist_updated, 1700000000);
+    assert.equal(api.weav3rResults.get(42).totalCount, 7);
+    assert.match(data.errors.join(' '), /truncated/);
+    api.weav3rResults.set(43, { status: 'success', timestamp: Date.now(), traders: [], totalCount: 0 });
+    assert.equal(api.getItemTraders(43, {}).errors.length, 0);
+    assert.match(api.getItemTraders(43, {}).notes.join(' '), /returned no offers/);
+    context.GM_xmlhttpRequest = (options) => options.onload({ status: 200, responseText: '{"item_id":99,"traders":[]}' });
+    await assert.rejects(api.fetchWeav3rTraders(42), /different item/);
+});
+
+test('five-minute freshness excludes expired and failed-refresh data but retains visible estimates', async () => {
+    const { api, context } = createHarness();
+    const now = 1700000000000;
+    context.Date = { now: () => now };
+    const success = {
+        status: 'success',
+        traders: [{ player_id: 1, player_name: 'A', price: 100 }],
+        timestamp: now - 299999,
+        totalCount: 1
+    };
+    api.weav3rResults.set(42, success);
+    assert.equal(api.getItemTraders(42, {}).traders.length, 1);
+    api.weav3rResults.set(42, { ...success, timestamp: now - 300000 });
+    assert.equal(api.getItemTraders(42, {}).traders.length, 0);
+    assert.equal(api.getItemTraders(42, {}).staleOffers.length, 1);
+    assert.equal(api.isFreshMarketplaceResult({ ...success, timestamp: now + 1 }), false);
+    assert.equal(api.isFreshMarketplaceResult({ ...success, generatedAt: (now - 301000) / 1000 }), false);
+    api.weav3rResults.set(42, success);
+    context.GM_xmlhttpRequest = (options) => options.onload({ status: 503, responseText: '' });
+    await api.loadWeav3rForItem(42, 'A', makeElement(), makeElement());
+    const data = api.getItemTraders(42, {});
+    assert.equal(data.traders.length, 0);
+    assert.equal(data.staleOffers[0].price, 100);
+    assert.equal(api.weav3rResults.get(42).status, 'error');
+    assert.match(data.errors.join(' '), /HTTP 503/);
+});
+
+test('pricelists retain bulk fields without calculating bulk payouts or trading stale estimates', async () => {
+    const { api, context } = createHarness();
+    context.GM_xmlhttpRequest = (options) =>
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify([{ itemId: 42, buyPrice: 100, bulkThreshold: 5, bulkBuyPrice: 125 }])
+        });
+    await api.loadPreferredPricelist(1, makeElement());
+    assert.equal(api.preferredPricelists.get(1).prices.get(42).bulkBuyPrice, 125);
+    const items = [{ id: 42, name: 'A', sellQty: 5 }];
+    const card = makeElement();
+    api.fillPreferredTraderCard(card, 1, items, {});
+    assert.match(card.children[1].textContent, /\$100 each/);
+    assert.match(card.children[1].textContent, /Bulk pricing available/);
+    assert.doesNotMatch(card.children[1].textContent, /\$125 each/);
+    const previous = api.preferredPricelists.get(1);
+    api.preferredPricelists.set(1, { ...previous, timestamp: Date.now() - 300000 });
+    api.fillPreferredTraderCard(card, 1, items, {});
+    assert.match(card.children[1].textContent, /Stale estimate/);
+    assert.equal(
+        card.children[0].children[1].children.some((child) => child.textContent === 'Copy Note'),
+        false
+    );
+});
+
+test('an expired empty preferred pricelist is not presented as a fresh no-offer result', () => {
+    const { api } = createHarness();
+    api.preferredPricelists.set(1, { status: 'success', timestamp: Date.now() - 300000, prices: new Map() });
+    const card = makeElement();
+    api.fillPreferredTraderCard(card, 1, [{ id: 42, name: 'A', sellQty: 1 }], {});
+    assert.match(card.children[1].textContent, /pricelist has expired/);
+    assert.doesNotMatch(card.children[1].textContent, /No Weav3r offer found/);
+});
+
+test('full-basket eligibility checks all candidate IDs once, within the existing status concurrency', async () => {
+    const { api, context } = createHarness();
+    const ids = [];
+    context.GM_xmlhttpRequest = (options) => {
+        ids.push(Number(new URL(options.url).pathname.split('/').pop()));
+        queueMicrotask(() => options.onload({ status: 200, responseText: '{"status":{"state":"Okay"}}' }));
+        return { abort() {} };
+    };
+    const quote = (id, price) => ({
+        player_id: id,
+        player_name: `Trader ${id}`,
+        price,
+        last_action: Math.floor(Date.now() / 1000),
+        rating: { upvotes: 20, downvotes: 0, total: 20 },
+        source: 'weav3r'
+    });
+    const result = await api.groupTradesAsync(
+        [
+            { id: 1, name: 'A', sellQty: 1 },
+            { id: 2, name: 'B', sellQty: 1 }
+        ],
+        { 1: { traders: [quote(1, 100), quote(1, 95), quote(2, 90)] }, 2: { traders: [quote(2, 100), quote(1, 90)] } },
+        { activeOnly: true, apiKey: '1234567890abcdef', minProfitPct: 0, minRatingPct: 0, minUpvotes: 0, consolidationBoost: 0 }
+    );
+    assert.deepEqual(ids, [1, 2]);
+    assert.equal(result.baskets.length, 2);
+});
+
+test('preferred comparisons choose newer fresh pricelists without borrowing stale prices for trade notes', () => {
+    const { api, context } = createHarness();
+    const now = 1700000000000;
+    context.Date = { now: () => now };
+    api.weav3rResults.set(42, {
+        status: 'success',
+        timestamp: now - 1000,
+        traders: [{ player_id: 1, player_name: 'Buyer', price: 90 }]
+    });
+    api.preferredPricelists.set(1, {
+        status: 'success',
+        timestamp: now,
+        prices: new Map([[42, { price: 110 }]])
+    });
+    const card = makeElement();
+    const items = [{ id: 42, name: 'A', sellQty: 2 }];
+    api.fillPreferredTraderCard(card, 1, items, {});
+    assert.match(card.children[1].textContent, /\$110 each \(Weav3r pricelist\)/);
+    api.preferredPricelists.set(1, {
+        status: 'error',
+        error: 'HTTP 503',
+        previous: api.preferredPricelists.get(1)
+    });
+    api.fillPreferredTraderCard(card, 1, items, {});
+    assert.match(card.children[1].textContent, /HTTP 503/);
+    assert.match(card.children[2].textContent, /\$90 each/);
+    assert.doesNotMatch(card.children[2].textContent, /Stale estimate/);
+});
+
+test('TornExchange refresh failures retain only stale observations and do not masquerade as an empty success', async () => {
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_te_enabled: 'true',
+            tc_smart_trader_tc_te_api_key: JSON.stringify('te-key')
+        },
+        {
+            'tc-st-btn-te-load': makeElement(),
+            'tc-st-te-status': makeElement()
+        }
+    );
+    context.GM_xmlhttpRequest = (options) =>
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify({
+                status: 'success',
+                data: { 42: { traders: [{ trader_id: 1, trader: 'Buyer', price: 100, vote_score: 10 }] } }
+            })
+        });
+    await api.loadTornExchangeListingsFromButton();
+    context.GM_xmlhttpRequest = (options) => options.onload({ status: 429, responseText: '' });
+    await api.loadTornExchangeListingsFromButton();
+    const data = api.getItemTraders(42, api.getConfig());
+    assert.equal(data.traders.length, 0);
+    assert.equal(data.staleOffers.length, 1);
+    assert.match(data.errors.join(' '), /HTTP 429/);
+});
+
+test('analysis renders basket rankings before alternatives and exposes stale evidence without fetching', async () => {
+    const deck = makeElement();
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_active_only: 'false'
+        },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': makeElement(),
+            'tc-st-cards-deck': deck
+        }
+    );
+    const now = Date.now();
+    const quote = { player_id: 1, player_name: 'Buyer', price: 100, rating: { upvotes: 20, downvotes: 0, total: 20 }, source: 'weav3r' };
+    api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
+    api.weav3rResults.set(42, { status: 'success', timestamp: now, traders: [quote], totalCount: 1 });
+    let requestCount = 0;
+    context.GM_xmlhttpRequest = () => {
+        requestCount += 1;
+    };
+    await api.runBuyerAnalysis();
+    const basketIndex = deck.children.findIndex((child) => child.textContent === 'Full-basket buyers');
+    const alternativesIndex = deck.children.findIndex((child) => child.textContent.startsWith('Per-item alternatives'));
+    assert.equal(basketIndex, 0);
+    assert.ok(alternativesIndex > basketIndex);
+    assert.equal(deck.children.filter((child) => child.className === 'tc-st-trade-card').length, 3);
+    api.weav3rResults.set(42, { status: 'success', timestamp: now - 300000, traders: [quote], totalCount: 1 });
+    await api.runBuyerAnalysis();
+    assert.ok(deck.children.some((child) => child.textContent.includes('Stale/failed-refresh estimates')));
+    assert.equal(
+        deck.children.some((child) => child.className === 'tc-st-trade-card'),
+        false
+    );
+    assert.equal(requestCount, 0);
+});
+
+test('displayed recommendations expire without making marketplace requests', async () => {
+    const deck = makeElement();
+    const status = makeElement();
+    const { api, context } = createHarness(
+        { tc_smart_trader_tc_active_only: 'false' },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': deck
+        }
+    );
+    let now = 1700000000000;
+    context.Date = { now: () => now };
+    api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
+    api.weav3rResults.set(42, {
+        status: 'success',
+        timestamp: now - 299000,
+        totalCount: 1,
+        traders: [{ player_id: 1, price: 100, rating: { upvotes: 20, downvotes: 0, total: 20 }, source: 'weav3r' }]
+    });
+    let requests = 0;
+    context.GM_xmlhttpRequest = () => {
+        requests += 1;
+    };
+    await api.runBuyerAnalysis();
+    const timer = [...context.timers.values()][0];
+    assert.equal(timer.delay, 1000);
+    now += 1000;
+    timer.callback();
+    assert.match(deck.children[0].textContent, /Loaded data expired/);
+    assert.match(status.textContent, /no marketplace request was made/);
+    assert.equal(requests, 0);
+});
+
+test('failed marketplace refresh removes displayed trade cards and leaves only stale estimates', async () => {
+    for (const provider of ['weav3r', 'tornexchange']) {
+        const deck = makeElement();
+        const { api, context } = createHarness(
+            {
+                tc_smart_trader_tc_active_only: 'false',
+                tc_smart_trader_tc_min_r_pct: '0',
+                tc_smart_trader_tc_min_up: '0',
+                tc_smart_trader_tc_te_enabled: provider === 'tornexchange' ? 'true' : 'false',
+                tc_smart_trader_tc_te_api_key: JSON.stringify('te-key')
+            },
+            {
+                'tc-st-btn-run': makeElement(),
+                'tc-st-results-container': makeElement(),
+                'tc-st-results-status': makeElement(),
+                'tc-st-cards-deck': deck,
+                'tc-st-btn-te-load': makeElement(),
+                'tc-st-te-status': makeElement()
+            }
+        );
+        api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
+        const button = makeElement();
+        const status = makeElement();
+        const load = () =>
+            provider === 'weav3r' ? api.loadWeav3rForItem(42, 'A', button, status) : api.loadTornExchangeListingsFromButton();
+        context.GM_xmlhttpRequest = (options) =>
+            options.onload({
+                status: 200,
+                responseText: JSON.stringify(
+                    provider === 'weav3r'
+                        ? { traders: [{ player_id: 1, price: 100 }] }
+                        : { status: 'success', data: { 42: { traders: [{ trader_id: 1, price: 100, vote_score: 10 }] } } }
+                )
+            });
+        await load();
+        await api.runBuyerAnalysis();
+        assert.ok(
+            deck.children.some((child) => child.className === 'tc-st-trade-card'),
+            provider
+        );
+
+        context.GM_xmlhttpRequest = (options) => options.onload({ status: 503, responseText: '' });
+        await load();
+        assert.equal(
+            deck.children.some((child) => child.className === 'tc-st-trade-card'),
+            false,
+            provider
+        );
+        await api.runBuyerAnalysis();
+        assert.ok(
+            deck.children.some((child) => child.textContent.includes('Stale/failed-refresh estimates')),
+            provider
+        );
+        assert.equal(
+            deck.children.some((child) => child.className === 'tc-st-trade-card'),
+            false,
+            provider
+        );
+    }
+});
+
+test('a pending refresh clears old cards and blocks analysis until it finishes', async () => {
+    const deck = makeElement();
+    const { api, context } = createHarness(
+        { tc_smart_trader_tc_active_only: 'false' },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': makeElement(),
+            'tc-st-cards-deck': deck
+        }
+    );
+    api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
+    api.weav3rResults.set(42, {
+        status: 'success',
+        timestamp: Date.now(),
+        traders: [{ player_id: 1, price: 100, rating: { upvotes: 20, downvotes: 0, total: 20 }, source: 'weav3r' }]
+    });
+    let request;
+    context.GM_xmlhttpRequest = (options) => {
+        request = options;
+    };
+    await api.runBuyerAnalysis();
+    assert.ok(deck.children.some((child) => child.className === 'tc-st-trade-card'));
+
+    const refresh = api.loadWeav3rForItem(42, 'A', makeElement(), makeElement());
+    assert.equal(
+        deck.children.some((child) => child.className === 'tc-st-trade-card'),
+        false
+    );
+    await api.runBuyerAnalysis();
+    assert.equal(
+        deck.children.some((child) => child.className === 'tc-st-trade-card'),
+        false
+    );
+    request.onload({ status: 503, responseText: '' });
+    await refresh;
+    assert.equal(
+        deck.children.some((child) => child.className === 'tc-st-trade-card'),
+        false
     );
 });
 

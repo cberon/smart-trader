@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn City - Smart Trader
 // @namespace    https://torn.com/
-// @version      5.10.0
+// @version      5.11.0
 // @description  Compare manually loaded marketplace offers and prepare item trade recommendations on Torn.
 // @author       MegaDongMan
 // @license      MIT
@@ -44,6 +44,7 @@
     const TORN_STATUS_ANALYSIS_DEADLINE_MS = 15 * 1000;
     const REQUEST_TIMEOUT_MS = 5000;
     const TE_BULK_CACHE_TTL_MS = 5 * 60 * 1000;
+    const WEAV3R_CACHE_TTL_MS = 5 * 60 * 1000;
     const PENDING_TRADE_NOTE_KEY = 'pendingTradeNote';
     const PENDING_TRADE_NOTE_TTL_MS = 10 * 60 * 1000;
     const TRADE_DESCRIPTION_WAIT_MS = 30 * 1000;
@@ -56,6 +57,8 @@
     const activeTornStatusRequests = new Set();
     let analysisGeneration = 0;
     let analysisRunning = false;
+    let analysisExpiryTimer = null;
+    let analysisExpiresAt = Infinity;
     let tornCredentialRevision = 0;
     let lastSavedConfig = null;
     let teCredentialRevision = 0;
@@ -133,7 +136,7 @@
         return {
             apiKey: String(getStoredValue('tc_torn_api_key', DEFAULT_CONFIG.apiKey) ?? ''),
             minProfitPct: readNumber('tc_min_p_pct', DEFAULT_CONFIG.minProfitPct, 50, 100),
-            minRatingPct: readNumber('tc_min_r_pct', DEFAULT_CONFIG.minRatingPct, 50, 100),
+            minRatingPct: readNumber('tc_min_r_pct', DEFAULT_CONFIG.minRatingPct, 0, 100),
             minUpvotes: readNumber('tc_min_up', DEFAULT_CONFIG.minUpvotes, 0, 100),
             consolidationBoost: readNumber('tc_cluster_b', DEFAULT_CONFIG.consolidationBoost, 0, 25),
             activeOnly: readBoolean('tc_active_only', DEFAULT_CONFIG.activeOnly),
@@ -227,6 +230,10 @@
         if (!Number.isFinite(price) || price <= 0) return null;
 
         const rating = isRecord(rawTrader.rating) ? rawTrader.rating : {};
+        const hasRatingNumber = (value) => value !== null && value !== undefined && Number.isFinite(Number(value)) && Number(value) >= 0;
+        const hasUpvotes = hasRatingNumber(rating.upvotes);
+        const hasTotal = hasRatingNumber(rating.total) && Number(rating.total) >= Number(rating.upvotes);
+        const hasDownvotes = hasRatingNumber(rating.downvotes);
         const traderId = getTraderId(rawTrader);
         const traderName = getTraderName(rawTrader);
 
@@ -243,6 +250,9 @@
             },
             last_action: toNonNegativeNumber(rawTrader.last_action),
             last_trade: toNonNegativeNumber(rawTrader.last_trade),
+            sponsored: rawTrader.sponsored === 1,
+            pricelist_updated: toNonNegativeNumber(rawTrader.pricelist_updated),
+            reputationKnown: source !== 'tornexchange' && hasUpvotes && (hasTotal || hasDownvotes),
             vote_score: Number.isFinite(Number(rawTrader.vote_score)) ? Number(rawTrader.vote_score) : 0,
             source
         };
@@ -257,10 +267,19 @@
         [...activeTornStatusRequests].forEach((cancelRequest) => cancelRequest());
     }
 
-    function invalidateCurrentAnalysis(message = '') {
-        if (!analysisRunning) return;
-        analysisGeneration += 1;
-        cancelActiveTornStatusRequests();
+    function invalidateCurrentAnalysis(message = '', preserveDisplayed = false) {
+        if (analysisRunning) {
+            analysisGeneration += 1;
+            cancelActiveTornStatusRequests();
+        }
+        const cardsDeck = document.getElementById('tc-st-cards-deck');
+        if (!preserveDisplayed && cardsDeck?.children.length > 0) {
+            if (analysisExpiryTimer !== null) clearTimeout(analysisExpiryTimer);
+            analysisExpiryTimer = null;
+            analysisExpiresAt = Infinity;
+            cardsDeck.replaceChildren();
+            appendAnalysisMessage(cardsDeck, 'Analysis inputs changed. Run Find Best Buyers again.');
+        }
         if (message) reportStatus(message);
     }
 
@@ -383,7 +402,10 @@
             }
 
             const state = response.status?.state;
-            if (typeof state !== 'string' || state.length === 0) {
+            if (
+                typeof state !== 'string' ||
+                !['okay', 'hospital', 'jail', 'federal', 'traveling', 'abroad'].includes(state.toLowerCase())
+            ) {
                 throw new Error('Torn API response did not include a valid player status.');
             }
 
@@ -420,11 +442,19 @@
             throw new Error('Weav3r response did not include a traders list.');
         }
 
-        return response.traders.map((trader) => {
+        const traders = response.traders.map((trader) => {
             const normalized = normalizeTrader(trader, 'weav3r');
             if (!normalized) throw new Error('Weav3r returned an invalid trader record.');
             return normalized;
         });
+        if (response.item_id !== undefined && toPositiveId(response.item_id) !== Number(itemId)) {
+            throw new Error('Weav3r returned offers for a different item.');
+        }
+        return {
+            traders,
+            totalCount: Number.isSafeInteger(response.total_count) && response.total_count >= 0 ? response.total_count : null,
+            generatedAt: toNonNegativeNumber(response.generated_at)
+        };
     }
 
     async function fetchWeav3rPricelist(traderId) {
@@ -443,7 +473,14 @@
             const itemId = toPositiveId(entry.itemId);
             const price = Number(entry.buyPrice);
             if (!itemId || !Number.isFinite(price) || price <= 0) return;
-            prices.set(itemId, Math.max(price, prices.get(itemId) ?? 0));
+            const bulkThreshold = toPositiveId(entry.bulkThreshold);
+            const bulkBuyPrice = Number(entry.bulkBuyPrice);
+            const quote = {
+                price,
+                bulkThreshold,
+                bulkBuyPrice: Number.isFinite(bulkBuyPrice) && bulkBuyPrice > 0 ? bulkBuyPrice : null
+            };
+            if (!prices.has(itemId) || price > prices.get(itemId).price) prices.set(itemId, quote);
         });
         return prices;
     }
@@ -477,11 +514,7 @@
                     player_name: entry.trader,
                     price: entry.price,
                     vote_score: voteScore,
-                    rating: {
-                        upvotes: Math.max(voteScore, 0),
-                        downvotes: Math.max(-voteScore, 0),
-                        total: Math.abs(voteScore)
-                    }
+                    rating: {}
                 },
                 'tornexchange'
             );
@@ -491,32 +524,80 @@
     }
 
     function mergeTraderSources(weav3rTraders, tornExchangeTraders) {
-        const merged = [];
-        const seenIds = new Set();
-        const seenNames = new Set();
+        return [...weav3rTraders, ...tornExchangeTraders];
+    }
 
-        [...weav3rTraders, ...tornExchangeTraders].forEach((trader) => {
-            const traderId = getTraderId(trader);
-            const normalizedName = getTraderName(trader).toLowerCase();
-            if ((traderId && seenIds.has(traderId)) || seenNames.has(normalizedName)) return;
-            if (traderId) seenIds.add(traderId);
-            seenNames.add(normalizedName);
-            merged.push(trader);
-        });
+    function isFreshMarketplaceResult(result, lifetime = WEAV3R_CACHE_TTL_MS) {
+        const age = Date.now() - result?.timestamp;
+        const generatedAge = result?.generatedAt > 0 ? Date.now() - result.generatedAt * 1000 : 0;
+        return result?.status === 'success' && age >= 0 && age < lifetime && generatedAge >= 0 && generatedAge < lifetime;
+    }
 
-        return merged;
+    function getFreshnessDeadline(result, lifetime = WEAV3R_CACHE_TTL_MS) {
+        if (!isFreshMarketplaceResult(result, lifetime)) return Infinity;
+        const generatedDeadline = result.generatedAt > 0 ? result.generatedAt * 1000 + lifetime : Infinity;
+        return Math.min(result.timestamp + lifetime, generatedDeadline);
+    }
+
+    function scheduleAnalysisExpiry(deadline) {
+        if (!Number.isFinite(deadline) || deadline >= analysisExpiresAt) return;
+        if (analysisExpiryTimer !== null) clearTimeout(analysisExpiryTimer);
+        analysisExpiresAt = deadline;
+        const expire = () => {
+            const remaining = analysisExpiresAt - Date.now();
+            if (remaining > 0) {
+                analysisExpiryTimer = setTimeout(expire, remaining);
+                return;
+            }
+            analysisExpiryTimer = null;
+            analysisExpiresAt = Infinity;
+            const cardsDeck = document.getElementById('tc-st-cards-deck');
+            if (cardsDeck) {
+                cardsDeck.replaceChildren();
+                appendAnalysisMessage(cardsDeck, 'Loaded data expired. Run Find Best Buyers again to review stale estimates.');
+            }
+            reportStatus('Loaded data expired. Run Find Best Buyers again; no marketplace request was made.');
+        };
+        expire();
+    }
+
+    function getLastSuccessfulResult(result) {
+        return result?.status === 'success' ? result : result?.previous;
     }
 
     function getItemTraders(itemId, config) {
         const weav3rResult = weav3rResults.get(itemId);
-        const weav3rTraders = weav3rResult?.status === 'success' ? weav3rResult.traders : [];
+        const weav3rTraders = isFreshMarketplaceResult(weav3rResult) ? weav3rResult.traders : [];
         const tornExchangeTraders = [];
         const errors = [];
+        const notes = [];
+        const staleOffers = [];
+        const previous = getLastSuccessfulResult(weav3rResult);
 
         if (!weav3rResult) {
             errors.push('Weav3r offers have not been loaded for this item.');
         } else if (weav3rResult.status === 'error') {
             errors.push(`Weav3r: ${weav3rResult.error}`);
+        } else if (!isFreshMarketplaceResult(weav3rResult)) {
+            errors.push('Weav3r offers have expired; reload this item manually.');
+        } else if (weav3rTraders.length === 0) {
+            notes.push('Weav3r returned no offers for this item.');
+        }
+        if (previous && !isFreshMarketplaceResult(weav3rResult)) {
+            staleOffers.push(...previous.traders);
+        }
+        if (previous) {
+            const organicIds = new Set(
+                previous.traders
+                    .filter((trader) => !trader.sponsored)
+                    .map(getTraderId)
+                    .filter(Boolean)
+            );
+            if (previous.totalCount === null || previous.totalCount === undefined) {
+                errors.push('Weav3r candidate coverage is unknown.');
+            } else if (previous.totalCount > organicIds.size) {
+                errors.push('Weav3r results may be truncated; not all eligible buyers were loaded.');
+            }
         }
 
         if (config.teEnabled) {
@@ -524,58 +605,85 @@
                 errors.push('TornExchange is enabled, but no API key is configured.');
             } else if (teBulkState.status === 'error') {
                 errors.push(`TornExchange: ${teBulkState.error}`);
-            } else if (teBulkState.status !== 'success' || Date.now() - teBulkState.timestamp >= TE_BULK_CACHE_TTL_MS) {
+            } else if (!isFreshMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS)) {
                 errors.push('TornExchange listings have not been loaded or have expired.');
             } else {
                 try {
                     tornExchangeTraders.push(...getTornExchangeTraders(teBulkState.data, itemId));
+                    if (tornExchangeTraders.length === 0) notes.push('TornExchange returned no offers for this item.');
                 } catch (error) {
                     errors.push(`TornExchange: ${error.message}`);
                 }
+            }
+            const tePrevious = getLastSuccessfulResult(teBulkState);
+            if (tePrevious && !isFreshMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS)) {
+                try {
+                    staleOffers.push(...getTornExchangeTraders(tePrevious.data, itemId));
+                } catch (error) {
+                    errors.push(`TornExchange stale data: ${error.message}`);
+                }
+            }
+            if (tornExchangeTraders.length > 0) {
+                errors.push('TornExchange exposes at most three buyers per item; vote counts and activity may be unavailable.');
             }
         }
 
         return {
             traders: mergeTraderSources(weav3rTraders, tornExchangeTraders),
             bestObservedPrice: [...weav3rTraders, ...tornExchangeTraders].reduce((maximum, trader) => Math.max(maximum, trader.price), 0),
-            errors
+            staleOffers,
+            receivedAt: previous?.timestamp,
+            generatedAt: previous?.generatedAt,
+            teReceivedAt: config.teEnabled ? getLastSuccessfulResult(teBulkState)?.timestamp : undefined,
+            errors,
+            notes
         };
+    }
+
+    function meetsReputationFilters(trader, config) {
+        if (trader.reputationKnown === false && (config.minUpvotes > 0 || config.minRatingPct > 0)) return false;
+        const { upvotes, downvotes } = trader.rating;
+        const total = trader.rating.total || upvotes + downvotes;
+        const ratingPct = total > 0 ? (upvotes / total) * 100 : 0;
+        return upvotes >= config.minUpvotes && ratingPct >= config.minRatingPct;
     }
 
     async function groupTradesAsync(items, traderMap, config, onStatusUpdate) {
         const trades = {};
+        const eligibleByItem = new Map();
         const unassigned = [];
         const maxAgeSec = (config.lastActionMinutes || 120) * 60;
         const deadlineAt = Date.now() + TORN_STATUS_ANALYSIS_DEADLINE_MS;
         const runStatusCache = new Map();
         const statusErrors = new Set();
         let unknownActivityCount = 0;
+        const generation = analysisGeneration;
 
-        for (const item of items) {
+        const orderedItems = [...items].sort((left, right) => left.id - right.id);
+        for (const item of orderedItems) {
+            if (generation !== analysisGeneration) break;
             const available = traderMap[item.id]?.traders ?? [];
             if (config.activeOnly) {
                 unknownActivityCount += available.filter((trader) => getActivityStatus(trader, maxAgeSec) === 'unknown').length;
             }
-            const reputableList = available.filter((trader) => {
-                const upvotes = trader.rating.upvotes;
-                const total = trader.rating.total || upvotes + trader.rating.downvotes;
-                const ratingPct = total > 0 ? (upvotes / total) * 100 : 0;
-                return trader.price > 0 && upvotes >= config.minUpvotes && ratingPct >= config.minRatingPct;
-            });
+            const reputableList = available.filter((trader) => trader.price > 0 && meetsReputationFilters(trader, config));
             const benchmarkPool = reputableList.length > 0 ? reputableList : available;
             const maxPrice = benchmarkPool.reduce((maximum, trader) => Math.max(maximum, trader.price), 0);
             const preliminaryCandidates = available.filter((trader) => {
+                if (!getTraderId(trader)) {
+                    statusErrors.add('Some marketplace trader records had no valid Torn player ID and could not be verified.');
+                    return false;
+                }
+                if (trader.reputationKnown === false && (config.minUpvotes > 0 || config.minRatingPct > 0)) {
+                    statusErrors.add('Some source observations lacked the vote counts required by the reputation filters.');
+                    return false;
+                }
                 if (trader.price <= 0) return false;
                 if (config.activeOnly && getActivityStatus(trader, maxAgeSec) !== 'active') return false;
 
                 const priceRatingPct = maxPrice > 0 ? (trader.price / maxPrice) * 100 : 0;
                 if (priceRatingPct < config.minProfitPct) return false;
-                const upvotes = trader.rating.upvotes;
-                if (upvotes < config.minUpvotes) return false;
-                const total = trader.rating.total || upvotes + trader.rating.downvotes;
-                const ratingPct = total > 0 ? (upvotes / total) * 100 : 0;
-                if (ratingPct < config.minRatingPct) return false;
-                return true;
+                return meetsReputationFilters(trader, config);
             });
 
             if (preliminaryCandidates.length === 0) {
@@ -589,59 +697,45 @@
                     const effectivePrice = trades[key] ? trader.price * (1 + config.consolidationBoost / 100) : trader.price;
                     return { trader, effectivePrice };
                 })
-                .sort((left, right) => right.effectivePrice - left.effectivePrice);
+                .sort((left, right) => right.effectivePrice - left.effectivePrice || compareTraderOffers(left.trader, right.trader));
 
             let bestTrader = null;
+            const eligible = [];
             if (!config.activeOnly) {
                 bestTrader = rankedCandidates[0]?.trader ?? null;
+                eligible.push(...preliminaryCandidates);
             } else {
-                if (rankedCandidates.some(({ trader }) => !getTraderId(trader))) {
-                    statusErrors.add('Some marketplace trader records had no valid Torn player ID and could not be verified.');
-                }
-                const candidatesWithIds = rankedCandidates.filter(({ trader }) => getTraderId(trader)).map(({ trader }) => trader);
+                const candidatesWithIds = rankedCandidates.map(({ trader }) => trader);
 
                 for (let index = 0; index < candidatesWithIds.length; index += TORN_STATUS_CONCURRENCY) {
+                    if (generation !== analysisGeneration) break;
                     const batch = candidatesWithIds.slice(index, index + TORN_STATUS_CONCURRENCY);
                     if (onStatusUpdate) {
                         onStatusUpdate(`Checking Torn status for ${batch.length} candidate trader(s)...`);
                     }
-                    const statuses = await Promise.all(
-                        batch.map((trader) => verifyTraderLiveStatus(getTraderId(trader), config.apiKey, runStatusCache, deadlineAt))
+                    const ids = [...new Set(batch.map(getTraderId))];
+                    const results = await Promise.all(
+                        ids.map((id) => verifyTraderLiveStatus(id, config.apiKey, runStatusCache, deadlineAt))
                     );
+                    const statuses = batch.map((trader) => results[ids.indexOf(getTraderId(trader))]);
 
                     statuses.forEach((status) => {
                         if (status.state === 'unknown' && status.error) statusErrors.add(status.error);
                     });
-                    const eligibleIndex = statuses.findIndex((status) => status.state === 'in_torn');
-                    if (eligibleIndex >= 0) {
-                        bestTrader = batch[eligibleIndex];
-                        break;
-                    }
+                    eligible.push(...batch.filter((trader, batchIndex) => statuses[batchIndex].state === 'in_torn'));
                 }
+                bestTrader = eligible[0] ?? null;
             }
+            eligibleByItem.set(item.id, eligible);
 
             if (bestTrader) {
                 const key = getTraderKey(bestTrader);
                 if (!trades[key]) {
                     trades[key] = { trader: bestTrader, items: [], total: 0 };
                 }
-                const subtotal = bestTrader.price * item.sellQty;
-                const diffCashUnit = bestTrader.price - maxPrice;
-                const diffCashTotal = diffCashUnit * item.sellQty;
-                const diffPct = maxPrice > 0 ? (diffCashUnit / maxPrice) * 100 : 0;
-                const isBestFit = diffCashUnit >= 0 || Math.abs(diffPct) < 0.05;
-
-                trades[key].items.push({
-                    item,
-                    unitPrice: bestTrader.price,
-                    maxPrice,
-                    diffCashUnit,
-                    diffCashTotal,
-                    diffPct,
-                    isBestFit,
-                    totalPrice: subtotal
-                });
-                trades[key].total += subtotal;
+                const entry = makeRankedTradeEntry(item, bestTrader, maxPrice);
+                trades[key].items.push(entry);
+                trades[key].total += entry.totalPrice;
             } else {
                 unassigned.push(item);
             }
@@ -649,9 +743,68 @@
 
         return {
             grouped: Object.values(trades).sort((a, b) => b.total - a.total),
+            ...rankBuyerAlternatives(orderedItems, eligibleByItem),
             unassigned,
             statusErrors: Array.from(statusErrors),
             unknownActivityCount
+        };
+    }
+
+    function compareTraderOffers(left, right) {
+        return (
+            right.price - left.price || getTraderId(left) - getTraderId(right) || String(left.source).localeCompare(String(right.source))
+        );
+    }
+
+    function makeRankedTradeEntry(item, trader, maxPrice) {
+        const diffCashUnit = trader.price - maxPrice;
+        const diffPct = maxPrice > 0 ? (diffCashUnit / maxPrice) * 100 : 0;
+        return {
+            item,
+            trader,
+            unitPrice: trader.price,
+            maxPrice,
+            diffCashUnit,
+            diffCashTotal: diffCashUnit * item.sellQty,
+            diffPct,
+            isBestFit: diffCashUnit >= 0 || Math.abs(diffPct) < 0.05,
+            totalPrice: trader.price * item.sellQty
+        };
+    }
+
+    function rankBuyerAlternatives(items, eligibleByItem) {
+        const baskets = new Map();
+        const perItem = new Map();
+        const perItemUnassigned = [];
+        items.forEach((item) => {
+            const offers = [...(eligibleByItem.get(item.id) ?? [])].sort(compareTraderOffers);
+            const best = offers[0];
+            if (!best) perItemUnassigned.push(item);
+            const seenIds = new Set();
+            offers.forEach((trader) => {
+                const id = getTraderId(trader);
+                if (seenIds.has(id)) return;
+                seenIds.add(id);
+                const entry = makeRankedTradeEntry(item, trader, best.price);
+                const basket = baskets.get(id) ?? { trader, items: [], total: 0 };
+                baskets.set(id, { ...basket, items: [...basket.items, entry], total: basket.total + entry.totalPrice });
+            });
+            if (best) {
+                const id = getTraderId(best);
+                const entry = makeRankedTradeEntry(item, best, best.price);
+                const trade = perItem.get(id) ?? { trader: best, items: [], total: 0 };
+                perItem.set(id, { ...trade, items: [...trade.items, entry], total: trade.total + entry.totalPrice });
+            }
+        });
+        const compareTotals = (left, right) => right.total - left.total || getTraderId(left.trader) - getTraderId(right.trader);
+        const rankedBaskets = [...baskets.values()].sort(compareTotals);
+        const perItemGrouped = [...perItem.values()].sort(compareTotals);
+        return {
+            baskets: rankedBaskets.filter((basket) => basket.items.length === items.length),
+            partialBaskets: rankedBaskets.filter((basket) => basket.items.length !== items.length),
+            perItemGrouped,
+            perItemUnassigned,
+            perItemTotal: perItemGrouped.reduce((total, trade) => total + trade.total, 0)
         };
     }
 
@@ -1106,7 +1259,7 @@
                             <span>Query TornExchange</span>
                             <input type="checkbox" id="tc-st-chk-te-enabled" style="cursor:pointer; width:13px; height:13px; accent-color:#669c04; margin:0;" />
                         </label>
-                        <span style="font-size:10px; color:#777; display:block; margin-top:2px;">TE vote_score is mapped into the rating pipeline so Min Rating &amp; Min Upvotes apply uniformly.</span>
+                        <span style="font-size:10px; color:#777; display:block; margin-top:2px;">TornExchange vote counts are unavailable, so its offers cannot pass positive reputation thresholds.</span>
                     </div>
                 </div>
                 <fieldset style="border:1px solid #333; margin:10px 0 0; padding:8px; min-width:0;">
@@ -1131,7 +1284,7 @@
                 </table>
                 <p style="font-size:10px; color:#aaa; line-height:1.4;">
                     Marketplace lookups are user-triggered: one item ID goes to Weav3r per item lookup, one preferred trader ID per Load pricelist click, and TornExchange receives its key only when you click the load button. Review the
-                    <a href="https://weav3r.dev/terms" target="_blank" rel="noopener noreferrer">Weav3r terms</a> and
+                    <a href="https://weav3r.dev/terms-of-service" target="_blank" rel="noopener noreferrer">Weav3r terms</a> and
                     <a href="https://tornexchange.com/tos" target="_blank" rel="noopener noreferrer">TornExchange terms</a>
                     before using either provider. External marketplace integrations have not been approved by Torn staff.
                 </p>
@@ -1148,7 +1301,7 @@
                                 <span class="tc-tooltip-content">
                                     <b style="color:#85b922;">Price Rating % Calculation:</b><br>
                                     <span style="color:#999999;">(Buyer Offer ÷ Top Market Offer) × 100</span><br><br>
-                                    Requires the buyer to offer at least this % of the best offer across all sources (Weav3r + TornExchange).
+                                    Requires at least this % of the best reputation-qualified loaded offer for the item.
                                 </span>
                             </span>
                         </span>
@@ -1167,14 +1320,14 @@
                                 <span class="tc-tooltip-content">
                                     <b style="color:#79abdd;">Min Rating % Calculation:</b><br>
                                     <span style="color:#999999;">Weav3r: (Upvotes ÷ Total Reviews) × 100</span><br>
-                                    <span style="color:#999999;">TornExchange: vote_score &gt; 0 = 100%</span><br><br>
-                                    Both sources are filtered by the same threshold. TE entries with vote_score ≤ 0 fail.
+                                    <span style="color:#999999;">TornExchange: vote counts unavailable</span><br><br>
+                                    Offers without known vote counts cannot pass a positive rating threshold. To include TornExchange offers, set both reputation thresholds to 0 and turn off Active in Torn.
                                 </span>
                             </span>
                         </span>
                         <b id="lbl-min-rating">90%</b>
                     </label>
-                    <input type="range" id="rng-min-rating" min="50" max="100" />
+                    <input type="range" id="rng-min-rating" min="0" max="100" />
                 </div>
  
                 <!-- Min Upvotes -->
@@ -1187,8 +1340,8 @@
                                 <span class="tc-tooltip-content">
                                     <b style="color:#d4b106;">Min Upvotes Floor:</b><br>
                                     <span style="color:#999999;">Weav3r: upvote count</span><br>
-                                    <span style="color:#999999;">TornExchange: vote_score</span><br><br>
-                                    Both sources must meet this threshold. TE traders with 0 votes are filtered out.
+                                    <span style="color:#999999;">TornExchange: vote counts unavailable</span><br><br>
+                                    Offers without known vote counts cannot pass a positive upvote threshold.
                                 </span>
                             </span>
                         </span>
@@ -1207,7 +1360,7 @@
                                 <span class="tc-tooltip-content">
                                     <b style="color:#b292e0;">Cluster Bonus Calculation:</b><br>
                                     <span style="color:#999999;">Effective Price = Offer × (1 + Cluster%)</span><br><br>
-                                    If a buyer is already selected for one of your items, their offer for other items gets this % boost to bundle multiple items into fewer trades.
+                                    This boost applies only to the separate consolidation comparison; it does not change basket or per-item revenue rankings.
                                 </span>
                             </span>
                         </span>
@@ -1558,13 +1711,15 @@
         reportStatus(`Loading Weav3r offers for ${itemName}. This click sends one item lookup request.`);
 
         try {
-            const traders = await fetchWeav3rTraders(itemId);
-            weav3rResults.set(itemId, { status: 'success', traders, timestamp: Date.now() });
+            const result = await fetchWeav3rTraders(itemId);
+            const { traders } = result;
+            weav3rResults.set(itemId, { ...result, status: 'success', timestamp: Date.now() });
             statusElement.textContent =
                 traders.length > 0 ? `${traders.length} Weav3r offer(s) loaded.` : 'Weav3r returned no offers for this item.';
             reportStatus(`Weav3r lookup completed for ${itemName}.`);
         } catch (error) {
-            weav3rResults.set(itemId, { status: 'error', traders: [], error: error.message });
+            const previous = getLastSuccessfulResult(weav3rResults.get(itemId));
+            weav3rResults.set(itemId, { status: 'error', traders: [], error: error.message, previous });
             statusElement.textContent = `Weav3r lookup failed: ${error.message}`;
             reportStatus(`Weav3r lookup failed for ${itemName}: ${error.message}`);
             console.warn('[Smart Trader] Weav3r lookup failed:', error.message);
@@ -1602,7 +1757,8 @@
         invalidateCurrentAnalysis();
         button.disabled = true;
         marketplaceRequestsInFlight.add('tornexchange');
-        teBulkState = { status: 'loading', data: null, timestamp: 0, error: '' };
+        const previous = getLastSuccessfulResult(teBulkState);
+        teBulkState = { status: 'loading', data: null, timestamp: 0, error: '', previous };
         statusElement.textContent = 'Loading TornExchange listings...';
         reportStatus('Loading TornExchange listings. This click sends one bulk request to TornExchange.');
 
@@ -1616,7 +1772,13 @@
             statusElement.textContent = `${Object.keys(listings).length} item listing(s) loaded.`;
             reportStatus('TornExchange listings loaded. Find Best Buyers uses these cached results without another marketplace request.');
         } catch (error) {
-            teBulkState = { status: 'error', data: null, timestamp: 0, error: error.message };
+            teBulkState = {
+                status: 'error',
+                data: null,
+                timestamp: 0,
+                error: error.message,
+                previous: credentialRevision === teCredentialRevision ? previous : undefined
+            };
             statusElement.textContent = `TornExchange lookup failed: ${error.message}`;
             reportStatus(`TornExchange lookup failed: ${error.message}`);
             console.warn('[Smart Trader] TornExchange lookup failed:', error.message);
@@ -1752,15 +1914,38 @@
         const pricelist = preferredPricelists.get(traderId);
         return items.map((item) => {
             const result = weav3rResults.get(item.id);
-            const listingTrader =
-                result?.status === 'success'
-                    ? result.traders
-                          .filter((entry) => getTraderId(entry) === traderId)
-                          .reduce((best, entry) => (!best || entry.price > best.price ? entry : best), null)
-                    : null;
-            if (listingTrader) return { item, result, price: listingTrader.price, source: 'listing' };
-            const pricelistPrice = pricelist?.status === 'success' ? pricelist.prices.get(item.id) : undefined;
-            if (pricelistPrice) return { item, result, price: pricelistPrice, source: 'pricelist' };
+            const listing = getLastSuccessfulResult(result);
+            const previousPricelist = getLastSuccessfulResult(pricelist);
+            const listingTrader = listing
+                ? listing.traders
+                      .filter((entry) => getTraderId(entry) === traderId)
+                      .reduce((best, entry) => (!best || entry.price > best.price ? entry : best), null)
+                : null;
+            const pricelistQuote = previousPricelist?.prices.get(item.id);
+            const preferPricelist =
+                pricelistQuote &&
+                (!listingTrader ||
+                    (isFreshMarketplaceResult(pricelist) &&
+                        (!isFreshMarketplaceResult(result) || previousPricelist.timestamp > listing.timestamp)));
+            if (preferPricelist) {
+                return {
+                    item,
+                    result,
+                    price: pricelistQuote.price,
+                    source: 'pricelist',
+                    stale: !isFreshMarketplaceResult(pricelist),
+                    quote: pricelistQuote
+                };
+            }
+            if (listingTrader)
+                return {
+                    item,
+                    result,
+                    price: listingTrader.price,
+                    source: 'listing',
+                    stale: !isFreshMarketplaceResult(result),
+                    quote: pricelistQuote
+                };
             return { item, result, price: 0, source: '' };
         });
     }
@@ -1788,7 +1973,10 @@
         button.textContent = pricelist?.status === 'success' ? 'Reload pricelist' : 'Load pricelist';
         button.title = `Load trader ${traderId}'s full Weav3r pricelist (one request to weav3r.dev).`;
         button.addEventListener('click', () => {
-            loadPreferredPricelist(traderId, button).then(onLoaded);
+            loadPreferredPricelist(traderId, button).then(() => {
+                onLoaded();
+                scheduleAnalysisExpiry(getFreshnessDeadline(preferredPricelists.get(traderId)));
+            });
         });
         return button;
     }
@@ -1798,6 +1986,7 @@
         const requestId = `weav3r-pricelist:${traderId}`;
         if (marketplaceRequestsInFlight.has(requestId)) return;
         marketplaceRequestsInFlight.add(requestId);
+        invalidateCurrentAnalysis('', true);
         if (button) {
             button.disabled = true;
             button.textContent = 'Loading...';
@@ -1809,7 +1998,8 @@
             reportStatus(`Loaded ${prices.size} Weav3r pricelist entries for trader ${traderId}.`);
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Unknown error';
-            preferredPricelists.set(traderId, { status: 'error', error: message });
+            const previous = getLastSuccessfulResult(preferredPricelists.get(traderId));
+            preferredPricelists.set(traderId, { status: 'error', error: message, previous });
             console.warn(`[Smart Trader] Weav3r pricelist lookup failed: ${message}`);
             reportStatus(`Weav3r pricelist lookup failed for trader ${traderId}.`);
         } finally {
@@ -1830,7 +2020,7 @@
         name.textContent = knownName ? `${knownName} [${traderId}]` : `Trader #${traderId}`;
         const tradeNote = buildTradeNote(
             offers
-                .filter((offer) => offer.price > 0)
+                .filter((offer) => offer.price > 0 && !offer.stale)
                 .map((offer) => ({ quantity: offer.item.sellQty, name: offer.item.name, unitPrice: offer.price }))
         );
         const titleActions = document.createElement('div');
@@ -1849,18 +2039,24 @@
             card.appendChild(pricelistError);
         }
 
-        const pricelistLoaded = pricelist?.status === 'success';
-        offers.forEach(({ item, result, price, source }) => {
+        offers.forEach(({ item, result, price, source, stale, quote }) => {
             const row = document.createElement('p');
             row.style.cssText = 'margin:6px 0; overflow-wrap:anywhere;';
             if (price > 0) {
                 row.textContent = describePreferredOffer(item, price, source, traderMap[item.id]?.bestObservedPrice ?? 0);
-            } else if (pricelistLoaded) {
+                if (stale) row.textContent = `Stale estimate (excluded from fresh recommendations): ${row.textContent}`;
+                if (quote?.bulkThreshold && quote.bulkBuyPrice)
+                    row.textContent += ' Bulk pricing available; payout semantics unconfirmed, base-price estimate only.';
+            } else if (isFreshMarketplaceResult(pricelist)) {
                 row.textContent = `${item.name}: No Weav3r offer found, including the trader's pricelist.`;
+            } else if (pricelist?.status === 'success') {
+                row.textContent = `${item.name}: The pricelist has expired; reload it to check for an offer.`;
             } else if (!result) {
                 row.textContent = `${item.name}: Weav3r offers not loaded. Use Load Weav3r on this item or Load pricelist.`;
             } else if (result.status === 'error') {
                 row.textContent = `${item.name}: Weav3r lookup failed: ${result.error}`;
+            } else if (!isFreshMarketplaceResult(result)) {
+                row.textContent = `${item.name}: Weav3r item offers have expired; reload before checking availability.`;
             } else {
                 row.textContent = `${item.name}: No Weav3r offer found. Try Load pricelist; item lookups can omit traders.`;
             }
@@ -1906,23 +2102,26 @@
 
             const upvotes = trader.rating.upvotes;
             const downvotes = trader.rating.downvotes;
+            const sources = new Set(trade.items.map((entry) => entry.trader?.source ?? trader.source));
             traderDetails.appendChild(
                 createBadge(
-                    `👍 ${formatNum(upvotes)} / 👎 ${formatNum(downvotes)}`,
+                    trader.source === 'tornexchange'
+                        ? `TE net votes: ${trader.vote_score}`
+                        : trader.reputationKnown === false
+                          ? 'W3 reputation unavailable'
+                          : `👍 ${formatNum(upvotes)} / 👎 ${formatNum(downvotes)}`,
                     'tc-st-badge-up',
                     trader.source === 'tornexchange'
-                        ? `Rating mapped from TornExchange vote score ${trader.vote_score}.`
-                        : 'Rating from Weav3r marketplace.'
+                        ? 'Net vote score; upvote and downvote counts are unknown.'
+                        : 'Feedback from the header observation only. Each item quote must independently meet the filters.'
                 )
             );
             traderDetails.appendChild(createBadge(`${trade.items.length} item(s)`, 'tc-st-badge-items'));
             traderDetails.appendChild(
                 createBadge(
-                    trader.source === 'tornexchange' ? 'TE' : 'W3',
+                    sources.size > 1 ? 'W3 + TE' : trader.source === 'tornexchange' ? 'TE' : 'W3',
                     trader.source === 'tornexchange' ? 'tc-st-badge-te' : 'tc-st-badge-w3',
-                    trader.source === 'tornexchange'
-                        ? 'Price and trader information from TornExchange.'
-                        : 'Price and trader information from Weav3r.'
+                    'Each item row identifies the provider of its selected price. Feedback is not shared between sources.'
                 )
             );
 
@@ -1968,14 +2167,18 @@
                 const itemName = document.createElement('strong');
                 itemName.textContent = entry.item.name;
                 itemSummary.append(itemName, document.createTextNode(` @ ${formatMoney(entry.unitPrice)}`));
+                const source = entry.trader?.source ?? trader.source;
+                itemSummary.appendChild(
+                    document.createTextNode(` (${source === 'tornexchange' ? 'TE' : 'W3'}${entry.trader?.sponsored ? '; sponsored' : ''})`)
+                );
 
                 const priceBadge = document.createElement('span');
                 priceBadge.style.cssText = entry.isBestFit
                     ? 'color:#85b922; font-size:10px; font-weight:bold; margin-left:4px;'
                     : 'color:#e05252; font-size:10px; font-weight:bold; margin-left:4px;';
                 if (entry.isBestFit) {
-                    priceBadge.textContent = '(Best)';
-                    priceBadge.title = 'Top offer across loaded sources.';
+                    priceBadge.textContent = '(Best eligible)';
+                    priceBadge.title = 'Highest eligible fresh base-price offer among the loaded candidates.';
                 } else {
                     priceBadge.textContent = `(${entry.diffPct.toFixed(1)}%)`;
                     priceBadge.title = `Offer difference: ${formatMoney(Math.abs(entry.diffCashUnit))} each, ${formatMoney(Math.abs(entry.diffCashTotal))} total, compared with ${formatMoney(entry.maxPrice)}.`;
@@ -2010,6 +2213,82 @@
         }
     }
 
+    function appendAnalysisMessage(cardsDeck, message, heading = false) {
+        const element = document.createElement(heading ? 'h3' : 'p');
+        element.style.cssText = 'clear:both; font-size:12px; line-height:1.4; overflow-wrap:anywhere; margin:10px 0 6px;';
+        element.textContent = message;
+        cardsDeck.appendChild(element);
+    }
+
+    function renderMarketplaceEvidence(items, traderMap, cardsDeck) {
+        appendAnalysisMessage(
+            cardsDeck,
+            'Best among loaded eligible offers. Provider coverage is limited; base-price estimates are not guaranteed payouts.'
+        );
+        items.forEach((item) => {
+            const data = traderMap[item.id];
+            const age = data.receivedAt ? formatTimeAgo(data.receivedAt / 1000) : 'unknown';
+            const providerAge = data.generatedAt ? formatTimeAgo(data.generatedAt) : 'unknown';
+            appendAnalysisMessage(
+                cardsDeck,
+                `${item.name}: Weav3r received ${age}; provider generated ${providerAge}. ${[...data.errors, ...data.notes].join(' ')}`
+            );
+            if (data.teReceivedAt) {
+                appendAnalysisMessage(
+                    cardsDeck,
+                    `${item.name}: TornExchange received ${formatTimeAgo(data.teReceivedAt / 1000)}; provider generation time unknown.`
+                );
+            }
+            const bulkKnown = [...preferredPricelists.values()].some((result) => {
+                const quote = getLastSuccessfulResult(result)?.prices.get(item.id);
+                return quote?.bulkThreshold && quote.bulkBuyPrice;
+            });
+            if (bulkKnown) {
+                appendAnalysisMessage(
+                    cardsDeck,
+                    `${item.name}: a loaded pricelist has bulk pricing. Semantics are unconfirmed; recommendations use base prices only.`
+                );
+            }
+            if (data.staleOffers.length > 0) {
+                appendAnalysisMessage(
+                    cardsDeck,
+                    `Stale/failed-refresh estimates, excluded from recommendations for ${item.name}: ${data.staleOffers
+                        .map((offer) => `${getTraderName(offer)} (${offer.source}): ${formatMoney(offer.price)} each`)
+                        .join('; ')}.`
+                );
+            }
+        });
+    }
+
+    function renderBuyerAlternatives(result, items, cardsDeck) {
+        appendAnalysisMessage(cardsDeck, 'Full-basket buyers', true);
+        if (result.baskets.length > 0) {
+            renderTradeCards(result.baskets, [], cardsDeck);
+        } else {
+            appendAnalysisMessage(cardsDeck, 'No full-basket buyer among loaded eligible offers.');
+        }
+        if (result.partialBaskets.length > 0) {
+            appendAnalysisMessage(cardsDeck, 'Partial baskets (not full-basket recommendations)', true);
+            result.partialBaskets.forEach((basket) => {
+                const missing = items.filter((item) => !basket.items.some((entry) => entry.item.id === item.id));
+                const quantity = basket.items.reduce((total, entry) => total + entry.item.sellQty, 0);
+                appendAnalysisMessage(
+                    cardsDeck,
+                    `${getTraderName(basket.trader)} [${getTraderId(basket.trader)}]: ${basket.items.length}/${items.length} items, ${formatNum(quantity)} units; ${formatMoney(basket.total)} partial base estimate. Missing eligible fresh offers: ${missing.map((item) => item.name).join(', ')} (missing, stale, filtered or unverified).`
+                );
+            });
+        }
+        appendAnalysisMessage(cardsDeck, `Per-item alternatives: ${formatMoney(result.perItemTotal)} base estimate`, true);
+        renderTradeCards(result.perItemGrouped, result.perItemUnassigned, cardsDeck);
+        appendAnalysisMessage(cardsDeck, 'Optional consolidation comparison', true);
+        const consolidatedTotal = result.grouped.reduce((total, trade) => total + trade.total, 0);
+        appendAnalysisMessage(
+            cardsDeck,
+            `Configured cluster bonus: ${formatMoney(consolidatedTotal)}; ${formatMoney(Math.max(0, result.perItemTotal - consolidatedTotal))} less than the best loaded per-item assignments. The grouping bonus is not cash revenue.`
+        );
+        renderTradeCards(result.grouped, result.unassigned, cardsDeck);
+    }
+
     async function runBuyerAnalysis() {
         const runButton = document.getElementById('tc-st-btn-run');
         const items = Array.from(selectedItems.values(), (item) => ({ ...item }));
@@ -2038,6 +2317,14 @@
 
         analysisRunning = true;
         const currentGeneration = ++analysisGeneration;
+        if (analysisExpiryTimer !== null) clearTimeout(analysisExpiryTimer);
+        analysisExpiryTimer = null;
+        analysisExpiresAt = Infinity;
+        const expiryDeadlines = [
+            ...items.map((item) => getFreshnessDeadline(weav3rResults.get(item.id))),
+            ...(config.teEnabled ? [getFreshnessDeadline(teBulkState, TE_BULK_CACHE_TTL_MS)] : []),
+            ...config.preferredTraderIds.map((traderId) => getFreshnessDeadline(preferredPricelists.get(traderId)))
+        ];
         runButton.disabled = true;
         resultsBox.style.display = 'block';
         cardsDeck.replaceChildren();
@@ -2052,15 +2339,18 @@
                 itemData.errors.forEach((error) => sourceErrors.add(`${item.name}: ${error}`));
             });
 
-            const hasCurrentTornExchangeData =
-                config.teEnabled && teBulkState.status === 'success' && Date.now() - teBulkState.timestamp < TE_BULK_CACHE_TTL_MS;
-            const hasMarketplaceData = items.some((item) => weav3rResults.get(item.id)?.status === 'success' || hasCurrentTornExchangeData);
+            const hasCurrentTornExchangeData = config.teEnabled && isFreshMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS);
+            const hasMarketplaceData = items.some(
+                (item) => isFreshMarketplaceResult(weav3rResults.get(item.id)) || hasCurrentTornExchangeData
+            );
             if (!hasMarketplaceData) {
                 const prompt = document.createElement('p');
                 prompt.style.cssText = 'font-size:12px; line-height:1.4; margin:0 0 8px;';
                 prompt.textContent =
                     'No marketplace listings are loaded. Use a Weav3r button for each item and, if enabled, load TornExchange listings in Settings.';
                 cardsDeck.appendChild(prompt);
+                appendAnalysisMessage(cardsDeck, 'No full-basket buyer among loaded eligible offers.');
+                renderMarketplaceEvidence(items, traderMap, cardsDeck);
                 renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck);
                 statusEl.textContent = Array.from(sourceErrors).join(' ');
                 return;
@@ -2071,8 +2361,9 @@
             });
             if (currentGeneration !== analysisGeneration) return;
 
-            renderTradeCards(result.grouped, result.unassigned, cardsDeck);
+            renderBuyerAlternatives(result, items, cardsDeck);
             renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck);
+            renderMarketplaceEvidence(items, traderMap, cardsDeck);
             if (result.grouped.length === 0) {
                 const emptyMessage = document.createElement('p');
                 emptyMessage.textContent =
@@ -2084,8 +2375,8 @@
 
             const totalYield = result.grouped.reduce((sum, trade) => sum + trade.total, 0);
             const summary = [
-                `Analysis complete: ${result.grouped.length} trade(s) recommended.`,
-                `Expected revenue: ${formatMoney(totalYield)}.`
+                `Analysis complete: ${result.baskets.length} full-basket buyer(s) among loaded eligible offers.`,
+                `Per-item base estimate: ${formatMoney(result.perItemTotal)}. Consolidation estimate: ${formatMoney(totalYield)}.`
             ];
             if (sourceErrors.size > 0) {
                 summary.push(`Marketplace data may be incomplete: ${Array.from(sourceErrors).slice(0, 3).join(' ')}`);
@@ -2105,6 +2396,7 @@
         } finally {
             analysisRunning = false;
             runButton.disabled = false;
+            if (currentGeneration === analysisGeneration) scheduleAnalysisExpiry(Math.min(...expiryDeadlines));
             if (currentGeneration !== analysisGeneration && resultsBox.style.display !== 'none') {
                 statusEl.textContent = 'Analysis results were discarded because the selection or settings changed. Run the analysis again.';
             }

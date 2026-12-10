@@ -29,6 +29,8 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         getRowItemName,
         renderPreferredTraders,
         runBuyerAnalysis,
+        handleBuyerAnalysisAction,
+        acquireMarketplaceDataForAnalysis,
         buildTradeNote,
         takePendingTradeNote,
         getTradeStartTarget,
@@ -40,7 +42,8 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         fillPreferredTraderCard,
         selectedItems,
         weav3rResults,
-        preferredPricelists
+        preferredPricelists,
+        weav3rRequestTimes
     };
 `;
 
@@ -640,13 +643,15 @@ test('TornExchange bulk loading is a separate single-request action', async () =
     assert.match(status.textContent, /item listing\(s\) loaded/);
 });
 
-test('buyer analysis does not fetch marketplace data when none has been loaded', async () => {
+test('buyer analysis explains missing basket items from fresh cached results without fetching', async () => {
     const runButton = makeElement();
     const resultsBox = makeElement();
     const status = makeElement();
     const cardsDeck = makeElement();
     const { api, context } = createHarness(
-        {},
+        {
+            tc_smart_trader_tc_preferred_trader_ids: JSON.stringify([123])
+        },
         {
             'tc-st-btn-run': runButton,
             'tc-st-results-container': resultsBox,
@@ -658,13 +663,232 @@ test('buyer analysis does not fetch marketplace data when none has been loaded',
     context.GM_xmlhttpRequest = () => {
         requestCount += 1;
     };
-    api.selectedItems.set(42, { id: 42, name: 'Test item', sellQty: 1 });
+    api.selectedItems.set(42, { id: 42, name: 'Covered item', sellQty: 1 });
+    api.selectedItems.set(43, { id: 43, name: 'Missing item', sellQty: 1 });
+    api.weav3rResults.set(42, { status: 'success', timestamp: Date.now(), traders: [] });
+    api.weav3rResults.set(43, { status: 'success', timestamp: Date.now(), traders: [] });
+    api.preferredPricelists.set(123, {
+        status: 'success',
+        timestamp: Date.now(),
+        prices: new Map([[42, { price: 100 }]])
+    });
 
     await api.runBuyerAnalysis();
 
     assert.equal(requestCount, 0);
-    assert.match(status.textContent, /offers have not been loaded/);
-    assert.match(cardsDeck.children[0].textContent, /No marketplace listings are loaded/);
+    assert.match(status.textContent, /reused 3 fresh Weav3r result/);
+    assert.ok(
+        cardsDeck.children.some((child) =>
+            child.textContent.includes('No single eligible trader has fresh, filter-matching offers for all 2 selected items.')
+        )
+    );
+    assert.ok(
+        cardsDeck.children.some(
+            (child) =>
+                child.textContent.includes('Trader #123 has prices for 1/2 selected items') &&
+                child.textContent.includes("Missing from this trader's loaded data: Missing item.")
+        )
+    );
+});
+
+test('Find Best Buyers loads missing item offers, preferred pricelists, and enabled TornExchange data, then reuses cache', async () => {
+    const status = makeElement();
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_active_only: 'false',
+            tc_smart_trader_tc_preferred_trader_ids: JSON.stringify([123]),
+            tc_smart_trader_tc_te_enabled: 'true',
+            tc_smart_trader_tc_te_api_key: JSON.stringify('te-secret')
+        },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': makeElement(),
+            'tc-st-te-status': makeElement()
+        }
+    );
+    const requests = [];
+    context.GM_xmlhttpRequest = (options) => {
+        requests.push(options.url);
+        let response;
+        if (options.url.includes('/api/marketplace/')) {
+            const itemId = Number(options.url.match(/marketplace\/(\d+)\/traders/)[1]);
+            response = {
+                item_id: itemId,
+                traders: [
+                    {
+                        player_id: 123,
+                        player_name: 'Trader',
+                        price: 100,
+                        rating: { upvotes: 20, downvotes: 0, total: 20 }
+                    }
+                ]
+            };
+        } else if (options.url.includes('/api/pricelist/')) {
+            response = [{ itemId: 42, buyPrice: 95 }];
+        } else {
+            response = { status: 'success', data: {} };
+        }
+        options.onload({ status: 200, responseText: JSON.stringify(response) });
+    };
+    api.selectedItems.set(42, { id: 42, name: 'Item A', sellQty: 1 });
+    api.selectedItems.set(43, { id: 43, name: 'Item B', sellQty: 1 });
+
+    await api.runBuyerAnalysis();
+
+    assert.equal(requests.length, 4);
+    assert.match(requests[0], /api\/marketplace\/42\/traders/);
+    assert.match(requests[1], /api\/marketplace\/43\/traders/);
+    assert.match(requests[2], /api\/pricelist\/123/);
+    assert.match(requests[3], /tornexchange\.com\/api\/all_best_listings/);
+    assert.match(status.textContent, /Analysis complete/);
+    assert.match(status.textContent, /Loaded 2 Weav3r item result\(s\)/);
+    assert.match(status.textContent, /loaded 1 preferred pricelist/);
+    assert.match(status.textContent, /Loaded 0 TornExchange item listing/);
+
+    await api.runBuyerAnalysis();
+
+    assert.equal(requests.length, 4);
+    assert.match(status.textContent, /reused 3 fresh Weav3r result/);
+    assert.match(status.textContent, /Reused fresh TornExchange listings/);
+});
+
+test('Stop Search finishes the active lookup but starts no further marketplace requests', async () => {
+    const status = makeElement();
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_active_only: 'false',
+            tc_smart_trader_tc_te_enabled: 'true',
+            tc_smart_trader_tc_te_api_key: JSON.stringify('te-secret')
+        },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': makeElement()
+        }
+    );
+    const requests = [];
+    let activeRequest;
+    context.GM_xmlhttpRequest = (options) => {
+        requests.push(options.url);
+        activeRequest = options;
+    };
+    api.selectedItems.set(42, { id: 42, name: 'Item A', sellQty: 1 });
+    api.selectedItems.set(43, { id: 43, name: 'Item B', sellQty: 1 });
+
+    const analysis = api.runBuyerAnalysis();
+    await new Promise((resolve) => setImmediate(resolve));
+    api.handleBuyerAnalysisAction();
+    activeRequest.onload({
+        status: 200,
+        responseText: JSON.stringify({
+            item_id: 42,
+            traders: [
+                {
+                    player_id: 123,
+                    player_name: 'Trader',
+                    price: 100,
+                    rating: { upvotes: 20, downvotes: 0, total: 20 }
+                }
+            ]
+        })
+    });
+    await analysis;
+
+    assert.equal(requests.length, 1);
+    assert.match(requests[0], /api\/marketplace\/42\/traders/);
+    assert.match(status.textContent, /Search cancelled; analyzing data already loaded/);
+    assert.doesNotMatch(requests.join(' '), /tornexchange\.com/);
+});
+
+test('Stop Search cancels while waiting for the Weav3r rate window without making a request', async () => {
+    const status = makeElement();
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_active_only: 'false'
+        },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': makeElement()
+        }
+    );
+    let requestCount = 0;
+    context.GM_xmlhttpRequest = () => {
+        requestCount += 1;
+    };
+    api.weav3rRequestTimes.push(...Array(10).fill(Date.now()));
+    api.selectedItems.set(42, { id: 42, name: 'Item A', sellQty: 1 });
+
+    const analysis = api.runBuyerAnalysis();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.match(status.textContent, /10-request Weav3r cap is reached/);
+    api.handleBuyerAnalysisAction();
+    await analysis;
+
+    assert.equal(requestCount, 0);
+    assert.match(status.textContent, /Search cancelled; analyzing data already loaded/);
+});
+
+test('manual Weav3r lookups stop at the rolling per-minute request cap', async () => {
+    const { api, context } = createHarness();
+    const lookupStatus = makeElement();
+    let requestCount = 0;
+    context.GM_xmlhttpRequest = () => {
+        requestCount += 1;
+    };
+    api.weav3rRequestTimes.push(...Array(10).fill(Date.now()));
+
+    await api.loadWeav3rForItem(42, 'Test item', makeElement(), lookupStatus);
+
+    assert.equal(requestCount, 0);
+    assert.match(lookupStatus.textContent, /request cap reached/);
+});
+
+test('buyer analysis names the missing items from the eligible trader with the widest coverage', async () => {
+    const cardsDeck = makeElement();
+    const { api } = createHarness(
+        {
+            tc_smart_trader_tc_active_only: 'false'
+        },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': makeElement(),
+            'tc-st-cards-deck': cardsDeck
+        }
+    );
+    const quote = (id) => ({
+        player_id: id,
+        player_name: `Trader ${id}`,
+        price: 100,
+        rating: { upvotes: 20, downvotes: 0, total: 20 },
+        source: 'weav3r'
+    });
+    api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
+    api.selectedItems.set(43, { id: 43, name: 'B', sellQty: 1 });
+    api.selectedItems.set(44, { id: 44, name: 'C', sellQty: 1 });
+    api.weav3rResults.set(42, { status: 'success', timestamp: Date.now(), traders: [quote(123), quote(456)] });
+    api.weav3rResults.set(43, { status: 'success', timestamp: Date.now(), traders: [quote(123)] });
+    api.weav3rResults.set(44, { status: 'success', timestamp: Date.now(), traders: [quote(456)] });
+
+    await api.runBuyerAnalysis();
+
+    assert.ok(
+        cardsDeck.children.some((child) =>
+            child.textContent.includes('No single eligible trader has fresh, filter-matching offers for all 3 selected items.')
+        )
+    );
+    assert.ok(
+        cardsDeck.children.some(
+            (child) =>
+                child.textContent.includes('Trader 123 [123] has prices for 2/3 selected items') &&
+                child.textContent.includes("Missing from this trader's loaded data: C.")
+        )
+    );
 });
 
 test('preferred trader IDs persist and reject invalid or duplicate values', () => {
@@ -880,6 +1104,7 @@ test('analysis shows preferred offers even when no traders pass the filters', as
             }
         ]
     });
+    api.preferredPricelists.set(123, { status: 'success', timestamp: Date.now(), prices: new Map() });
     let requestCount = 0;
     context.GM_xmlhttpRequest = () => {
         requestCount += 1;
@@ -893,7 +1118,7 @@ test('analysis shows preferred offers even when no traders pass the filters', as
     assert.match(cardsDeck.children[0].textContent, /No recommendations from the loaded sources/);
 });
 
-test('analysis shows preferred links and missing-data status when no listings are loaded', async () => {
+test('analysis shows preferred links and marketplace failures when lookups are unavailable', async () => {
     const cardsDeck = makeElement();
     const { api } = createHarness(
         {
@@ -911,7 +1136,7 @@ test('analysis shows preferred links and missing-data status when no listings ar
     await api.runBuyerAnalysis();
 
     const card = cardsDeck.children.find((child) => child.className === 'tc-st-trade-card');
-    assert.match(card.children[1].textContent, /Weav3r offers not loaded/);
+    assert.match(card.children[1].textContent, /Weav3r .*lookup failed/);
     assert.match(card.children[0].children[1].children[0].href, /userID=123/);
 });
 
@@ -1204,7 +1429,7 @@ test('TornExchange refresh failures retain only stale observations and do not ma
     assert.match(data.errors.join(' '), /HTTP 429/);
 });
 
-test('analysis renders basket rankings before alternatives and exposes stale evidence without fetching', async () => {
+test('analysis renders basket rankings and stale evidence after a failed automatic refresh', async () => {
     const deck = makeElement();
     const { api, context } = createHarness(
         {
@@ -1222,8 +1447,9 @@ test('analysis renders basket rankings before alternatives and exposes stale evi
     api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
     api.weav3rResults.set(42, { status: 'success', timestamp: now, traders: [quote], totalCount: 1 });
     let requestCount = 0;
-    context.GM_xmlhttpRequest = () => {
+    context.GM_xmlhttpRequest = (options) => {
         requestCount += 1;
+        options.onload({ status: 503, responseText: '' });
     };
     await api.runBuyerAnalysis();
     const basketIndex = deck.children.findIndex((child) => child.textContent === 'Full-basket buyers');
@@ -1238,7 +1464,7 @@ test('analysis renders basket rankings before alternatives and exposes stale evi
         deck.children.some((child) => child.className === 'tc-st-trade-card'),
         false
     );
-    assert.equal(requestCount, 0);
+    assert.equal(requestCount, 1);
 });
 
 test('displayed recommendations expire without making marketplace requests', async () => {
@@ -1272,7 +1498,7 @@ test('displayed recommendations expire without making marketplace requests', asy
     now += 1000;
     timer.callback();
     assert.match(deck.children[0].textContent, /Loaded data expired/);
-    assert.match(status.textContent, /no marketplace request was made/);
+    assert.match(status.textContent, /No request was made; Find Best Buyers refreshes stale data after you click/);
     assert.equal(requests, 0);
 });
 

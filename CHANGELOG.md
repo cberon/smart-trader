@@ -2,6 +2,14 @@
 
 All notable changes to the Torn City Smart Trader userscript are recorded here. Versions follow [Semantic Versioning](https://semver.org/) and match the `@version` header in [src/smart-trader.user.js](src/smart-trader.user.js).
 
+## [5.12.0] - 2026-12-09
+
+### Added
+
+- **Find Best Buyers** loads missing or expired Weav3r item offers and configured preferred-trader pricelists sequentially, then loads one TornExchange bulk result when enabled with a key.
+- Fresh cache reuse, a Smart Trader cap of 10 Weav3r requests per rolling minute, HTTP 429 stop behavior, and Stop Search cancellation.
+- Clear no-full-basket messaging that identifies the trader with the broadest loaded coverage and names its missing items.
+
 ## [5.10.0] - 2026-12-06
 
 ### Added

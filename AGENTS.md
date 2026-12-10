@@ -30,14 +30,14 @@ The Torn development skill is named `SKILL,md` in this checkout. Read that exact
 * Read inventory data only from the Torn page the user is currently viewing. Never fetch, scrape, or parse Torn HTML pages; external Torn data must come from the Torn API.
 * Do not automate gameplay actions, submit forms, or initiate Torn page requests through timers, observers, or loops. The user must initiate gameplay actions. Prefilling fields is allowed.
 * Keep marketplace lookups transparent and user-triggered. Document each third-party host and data exchange, request manual review where Torn rules require it, and do not assume marketplace API calls are permitted merely because they are API requests.
-* Check the current Torn rules before release. A single user action must not fan out into prohibited non-API requests.
+* Do not automate Torn gameplay or fan one user action out into multiple non-API requests to Torn. Third-party marketplace API requests have a separate review boundary and must remain visible, user-triggered, and disclosed.
 * Keep desktop and Torn PDA behavior in scope: guard against framed execution, use `MutationObserver` for dynamic page content, provide safe `GM_getValue`/`GM_setValue` storage wrappers with a `localStorage` fallback, and check layouts at 360px width.
 * If the script uses an API key, disclose storage, sharing, purpose, and required access level wherever users enter the key. Store keys only as needed and never send them to an undeclared host.
 
 ## Marketplace request workflow
 
 * Never fetch or parse Torn profile HTML. Live travel status must use the Torn API and fail closed when status is unavailable.
-* A Weav3r lookup is a separate, explicit user action for one inventory item and sends one item ID. A TornExchange lookup is a separate explicit action and sends one bulk request.
-* The Find Best Buyers action must use only already-loaded marketplace data. It must not initiate marketplace requests.
-* Validate API response status and shape, distinguish provider failures from valid empty results, and never log request URLs or API keys.
+* Find Best Buyers may start a sequential marketplace queue after the user clicks it: request one Weav3r item ID per selected item with missing or expired data, one Weav3r pricelist per configured preferred trader with missing or expired data (up to three), and one TornExchange bulk listing when enabled with a key and not fresh in cache.
+* Reuse fresh marketplace cache for five minutes. Apply a Smart Trader cap of 10 Weav3r calls per rolling minute, stop further queued calls after HTTP 429, and let the user stop after the active request. Manual refresh buttons remain one request per click.
+* Do not make marketplace requests from timers, observers, page loads, or other background activity. Validate API response status and shape, distinguish provider failures from valid empty results, and never log request URLs or API keys.
 * Third-party integrations require accurate disclosure and manual review under current Torn rules. Do not claim Torn approval or compliance based only on the request flow.

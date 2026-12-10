@@ -2,6 +2,12 @@
 
 All notable changes to the Torn City Smart Trader userscript are recorded here. Versions follow [Semantic Versioning](https://semver.org/) and match the `@version` header in [src/smart-trader.user.js](src/smart-trader.user.js).
 
+## [5.12.1] - 2026-12-09
+
+### Fixed
+
+- Keep trade-card actions aligned beside long trader names, stack headers consistently in narrow cards, and keep item totals aligned while descriptions wrap.
+
 ## [5.12.0] - 2026-12-09
 
 ### Added

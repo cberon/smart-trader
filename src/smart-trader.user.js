@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn City - Smart Trader
 // @namespace    https://torn.com/
-// @version      5.12.0
+// @version      5.12.1
 // @description  Compare marketplace offers and prepare item trade recommendations on Torn.
 // @author       MegaDongMan
 // @license      MIT
@@ -1180,6 +1180,50 @@
                 box-sizing: border-box !important;
                 max-width: 100% !important;
                 overflow-wrap: anywhere !important;
+                container-type: inline-size;
+                container-name: tc-st-card;
+            }
+            .tc-st-card-header {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) auto;
+                align-items: start;
+                gap: 8px;
+            }
+            .tc-st-card-details {
+                display: flex;
+                align-items: center;
+                flex-wrap: wrap;
+                gap: 5px;
+                min-width: 0;
+            }
+            .tc-st-card-actions {
+                display: flex;
+                justify-content: flex-end;
+                flex-wrap: wrap;
+                gap: 6px;
+                min-width: 0;
+            }
+            .tc-st-card-actions > * {
+                flex-shrink: 0;
+            }
+            .tc-st-item-row {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) auto;
+                gap: 4px;
+                padding: 3px 0;
+                border-bottom: 1px dotted #333333;
+            }
+            .tc-st-item-row > span:first-child {
+                min-width: 0;
+            }
+            .tc-st-item-row > span:last-child {
+                white-space: nowrap;
+                text-align: right;
+            }
+            @container tc-st-card (max-width: 560px) {
+                .tc-st-card-header {
+                    grid-template-columns: minmax(0, 1fr);
+                }
             }
             .tc-st-badge-up {
                 background: #1c3611 !important;
@@ -2218,8 +2262,7 @@
         const offers = getPreferredOffers(traderId, items);
         const knownName = findKnownTraderName(traderId);
         const title = document.createElement('div');
-        title.style.cssText =
-            'display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px; overflow-wrap:anywhere;';
+        title.className = 'tc-st-card-header';
         const name = document.createElement('strong');
         name.style.cssText = 'flex:1 1 140px; min-width:0; overflow-wrap:anywhere;';
         name.textContent = knownName ? `${knownName} [${traderId}]` : `Trader #${traderId}`;
@@ -2229,7 +2272,7 @@
                 .map((offer) => ({ quantity: offer.item.sellQty, name: offer.item.name, unitPrice: offer.price }))
         );
         const titleActions = document.createElement('div');
-        titleActions.style.cssText = 'display:flex; flex-wrap:wrap; gap:6px;';
+        titleActions.className = 'tc-st-card-actions';
         if (tradeNote) titleActions.appendChild(createCopyNoteButton(tradeNote));
         titleActions.appendChild(createTradeLink(traderId, tradeNote));
         titleActions.appendChild(createPricelistButton(traderId, () => fillPreferredTraderCard(card, traderId, items, traderMap)));
@@ -2277,10 +2320,10 @@
             card.className = 'tc-st-trade-card';
 
             const header = document.createElement('div');
-            header.style.cssText = 'display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;';
+            header.className = 'tc-st-card-header';
 
             const traderDetails = document.createElement('div');
-            traderDetails.style.cssText = 'display:flex; align-items:center; flex-wrap:wrap; gap:5px;';
+            traderDetails.className = 'tc-st-card-details';
 
             const tradeNumber = document.createElement('span');
             tradeNumber.style.cssText = 'font-size:13px; font-weight:bold; color:#ffffff;';
@@ -2338,7 +2381,7 @@
             }
 
             const actions = document.createElement('div');
-            actions.style.cssText = 'display:flex; flex-wrap:wrap; gap:6px;';
+            actions.className = 'tc-st-card-actions';
             actions.appendChild(
                 createCopyButton(
                     'Copy Items',
@@ -2364,8 +2407,7 @@
             itemList.style.cssText = 'margin-top:8px; font-size:12px;';
             trade.items.forEach((entry) => {
                 const itemRow = document.createElement('div');
-                itemRow.style.cssText =
-                    'display:flex; justify-content:space-between; flex-wrap:wrap; gap:4px; padding:3px 0; border-bottom:1px dotted #333333;';
+                itemRow.className = 'tc-st-item-row';
 
                 const itemSummary = document.createElement('span');
                 itemSummary.append(document.createTextNode(`${formatNum(entry.item.sellQty)}x `));

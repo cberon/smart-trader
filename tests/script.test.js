@@ -607,13 +607,14 @@ test('a loaded Weav3r offer produces a trade recommendation without another mark
 
     assert.equal(requestCount, 1);
     assert.match(lookupStatus.textContent, /1 Weav3r offer/);
-    assert.match(analysisStatus.textContent, /1 full-basket buyer.*\$300/);
+    assert.match(analysisStatus.textContent, /1 eligible buyer.*\$300/);
     const card = cardsDeck.children.find((child) => child.className === 'tc-st-trade-card');
     assert.equal(
         card.children[0].children[1].children.find((child) => child.href).href,
         'https://www.torn.com/trade.php#step=start&userID=123&description=3x%20Test%20item%3A%20%24100%20each%20%7C%20%24300'
     );
-    assert.equal(card.children[2].textContent, 'Trade subtotal: $300');
+    assert.equal(card.children[1].children[0].children[1].textContent, '$300');
+    assert.equal(card.children.length, 2, 'single-item total is not repeated');
 });
 
 test('TornExchange bulk loading is a separate single-request action', async () => {
@@ -1082,6 +1083,99 @@ test('preferred trader IDs persist and reject invalid or duplicate values', () =
     assert.throws(() => api.validatePreferredTraderIds(['1e3']), /positive whole/);
     assert.throws(() => api.validatePreferredTraderIds(['123', '123']), /unique/);
     assert.throws(() => api.validatePreferredTraderIds(['1', '2', '3', '4']), /up to three/);
+});
+
+test('buyer display setting defaults to three, persists valid limits, and rejects invalid values', () => {
+    const { api } = createHarness();
+    const config = api.getConfig();
+    assert.equal(config.buyersToShow, 3);
+    api.saveConfig({ ...config, buyersToShow: 1 });
+    assert.equal(api.getConfig().buyersToShow, 1);
+    api.saveConfig({ ...config, buyersToShow: 10 });
+    assert.equal(api.getConfig().buyersToShow, 10);
+    api.saveConfig({ ...config, buyersToShow: '' });
+    assert.equal(api.getConfig().buyersToShow, 3);
+    for (const value of [0, 11, 1.5, 'not a number']) {
+        assert.throws(() => api.saveConfig({ ...config, buyersToShow: value }), /whole number from 1 to 10/);
+    }
+});
+
+test('single-item results limit displayed buyers and expose preferred comparisons without a new request', async () => {
+    const cardsDeck = makeElement();
+    const status = makeElement();
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_active_only: 'false',
+            tc_smart_trader_tc_preferred_trader_ids: JSON.stringify([1, 5])
+        },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': cardsDeck
+        }
+    );
+    api.selectedItems.set(42, { id: 42, name: 'Test item', sellQty: 2 });
+    const traders = [1, 2, 3, 4, 5].map((id) => ({
+        player_id: id,
+        player_name: `Trader ${id}`,
+        price: 110 - id,
+        rating: { upvotes: 20, downvotes: 0, total: 20 }
+    }));
+    api.weav3rResults.set(42, { status: 'success', timestamp: Date.now() - 10, traders });
+    for (const id of [1, 5]) {
+        api.preferredPricelists.set(id, {
+            status: 'success',
+            timestamp: Date.now(),
+            prices: new Map([[42, { price: id === 1 ? 109 : 80 }]])
+        });
+    }
+    let requestCount = 0;
+    context.GM_xmlhttpRequest = (options) => {
+        requestCount += 1;
+        options.onerror();
+    };
+
+    await api.runBuyerAnalysis();
+
+    const cards = cardsDeck.children.filter((child) => child.className === 'tc-st-trade-card');
+    assert.equal(cards.length, 4, 'three ranked buyers plus the outside preferred comparison are visible');
+    assert.match(cardsDeck.children[0].textContent, /Top buyers/);
+    assert.match(cardsDeck.children[1].textContent, /Showing 3 of 5/);
+    assert.match(cards[0].children[0].children[0].children[0].textContent, /Best eligible buyer/);
+    assert.ok(cards[0].children[0].children[0].children.some((child) => child.textContent === 'Preferred trader'));
+    assert.ok(
+        cardsDeck.children.some((child) => child.tagName === 'DETAILS' && child.children[0].textContent.includes('buyers shown above'))
+    );
+    assert.ok(cardsDeck.children.some((child) => child.textContent.includes('before filters')));
+    assert.ok(!cardsDeck.children.some((child) => /Per-item alternatives|Optional consolidation comparison/.test(child.textContent)));
+    assert.doesNotMatch(status.textContent, /consolidation|full-basket/i);
+    const showMore = cardsDeck.children.find((child) => child.textContent === 'Show more (2)');
+    const moreCards = cardsDeck.children[cardsDeck.children.indexOf(showMore) + 1];
+    showMore.listeners.click();
+    assert.equal(moreCards.children.length, 2);
+    assert.match(moreCards.children[0].children[0].children[0].children[0].textContent, /Buyer 4/);
+    assert.equal(showMore.hidden, true);
+    assert.match(cardsDeck.children[1].textContent, /Showing 5 of 5/);
+    assert.equal(requestCount, 0);
+});
+
+test('preferred comparisons remain visible when their price differs or their pricelist fails', () => {
+    const { api } = createHarness();
+    const item = { id: 42, name: 'Item', sellQty: 1 };
+    const trader = { player_id: 1, player_name: 'Preferred', price: 100 };
+    const trade = { trader, items: [{ item, unitPrice: 100 }] };
+    const traderMap = { 42: { bestObservedPrice: 100 } };
+    api.weav3rResults.set(42, { status: 'success', timestamp: Date.now() - 10, traders: [trader] });
+    api.preferredPricelists.set(1, { status: 'success', timestamp: Date.now(), prices: new Map([[42, { price: 90 }]]) });
+    const differentPriceDeck = makeElement();
+    api.renderPreferredTraders([item], traderMap, [1], differentPriceDeck, [trade]);
+    assert.match(differentPriceDeck.children[2].children[1].textContent, /\$90 each/);
+
+    api.preferredPricelists.set(1, { status: 'error', error: 'HTTP 503' });
+    const failedDeck = makeElement();
+    api.renderPreferredTraders([item], traderMap, [1], failedDeck, [trade]);
+    assert.match(failedDeck.children[2].children[1].textContent, /lookup failed: HTTP 503/);
 });
 
 test('preferred comparisons use Weav3r prices and highest loaded offer without fetching', () => {
@@ -1639,11 +1733,8 @@ test('analysis renders basket rankings and stale evidence after a failed automat
         options.onload({ status: 503, responseText: '' });
     };
     await api.runBuyerAnalysis();
-    const basketIndex = deck.children.findIndex((child) => child.textContent === 'Full-basket buyers');
-    const alternativesIndex = deck.children.findIndex((child) => child.textContent.startsWith('Per-item alternatives'));
-    assert.equal(basketIndex, 0);
-    assert.ok(alternativesIndex > basketIndex);
-    assert.equal(deck.children.filter((child) => child.className === 'tc-st-trade-card').length, 3);
+    assert.equal(deck.children[0].textContent, 'Top buyers');
+    assert.equal(deck.children.filter((child) => child.className === 'tc-st-trade-card').length, 1);
     api.weav3rResults.set(42, { status: 'success', timestamp: now - 300000, traders: [quote], totalCount: 1 });
     await api.runBuyerAnalysis();
     const details = deck.children.find((child) => child.tagName === 'DETAILS');
@@ -1653,6 +1744,37 @@ test('analysis renders basket rankings and stale evidence after a failed automat
         false
     );
     assert.equal(requestCount, 1);
+});
+
+test('multi-item results retain basket, per-item and consolidation comparisons with a limited initial list', async () => {
+    const deck = makeElement();
+    const { api } = createHarness(
+        { tc_smart_trader_tc_active_only: 'false', tc_smart_trader_tc_buyers_to_show: '1' },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': makeElement(),
+            'tc-st-cards-deck': deck
+        }
+    );
+    const traders = [1, 2].map((id) => ({
+        player_id: id,
+        player_name: `Trader ${id}`,
+        price: 100 - id,
+        rating: { upvotes: 20, downvotes: 0, total: 20 }
+    }));
+    for (const id of [42, 43]) {
+        api.selectedItems.set(id, { id, name: `Item ${id}`, sellQty: 1 });
+        api.weav3rResults.set(id, { status: 'success', timestamp: Date.now(), traders });
+    }
+
+    await api.runBuyerAnalysis();
+
+    assert.equal(deck.children[0].textContent, 'Full-basket buyers');
+    assert.match(deck.children[1].textContent, /Showing 1 of 2/);
+    assert.ok(deck.children.some((child) => child.textContent.startsWith('Per-item alternatives')));
+    assert.ok(deck.children.some((child) => child.textContent === 'Optional consolidation comparison'));
+    assert.ok(deck.children.some((child) => child.textContent === 'Show more (1)'));
 });
 
 test('displayed recommendations expire without making marketplace requests', async () => {

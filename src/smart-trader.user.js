@@ -33,6 +33,7 @@
         lastActionMinutes: 120,
         teApiKey: '',
         teEnabled: false,
+        buyersToShow: 3,
         preferredTraderIds: []
     };
 
@@ -136,6 +137,15 @@
         return ids.map(Number);
     }
 
+    function validateBuyersToShow(value) {
+        if (value === '' || value === null || value === undefined) return DEFAULT_CONFIG.buyersToShow;
+        const count = Number(value);
+        if (!Number.isInteger(count) || count < 1 || count > 10) {
+            throw new Error('Buyers to show must be a whole number from 1 to 10.');
+        }
+        return count;
+    }
+
     function getConfig() {
         return {
             apiKey: String(getStoredValue('tc_torn_api_key', DEFAULT_CONFIG.apiKey) ?? ''),
@@ -147,6 +157,7 @@
             lastActionMinutes: readNumber('tc_last_act_min', DEFAULT_CONFIG.lastActionMinutes, 5, 1440),
             teApiKey: String(getStoredValue('tc_te_api_key', DEFAULT_CONFIG.teApiKey) ?? ''),
             teEnabled: readBoolean('tc_te_enabled', DEFAULT_CONFIG.teEnabled),
+            buyersToShow: validateBuyersToShow(getStoredValue('tc_buyers_to_show', DEFAULT_CONFIG.buyersToShow)),
             preferredTraderIds: validatePreferredTraderIds(getStoredValue('tc_preferred_trader_ids', []))
         };
     }
@@ -162,6 +173,7 @@
             tc_last_act_min: Number(config.lastActionMinutes),
             tc_te_api_key: String(config.teApiKey ?? ''),
             tc_te_enabled: Boolean(config.teEnabled),
+            tc_buyers_to_show: validateBuyersToShow(config.buyersToShow),
             tc_preferred_trader_ids: validatePreferredTraderIds(config.preferredTraderIds)
         };
 
@@ -1244,6 +1256,15 @@
                 border-radius: 3px !important;
                 font-weight: bold !important;
             }
+            .tc-st-badge-preferred {
+                background: #373012 !important;
+                border: 1px solid #a48a39 !important;
+                color: #ffe28a !important;
+                font-size: 11px !important;
+                padding: 1px 5px !important;
+                border-radius: 3px !important;
+                font-weight: bold !important;
+            }
             .tc-st-badge-te {
                 background: #3a2a12 !important;
                 border: 1px solid #6b4d1e !important;
@@ -1363,6 +1384,12 @@
                         <label for="tc-st-cfg-action-min" style="font-size:11px; color:#aaa; display:block; margin-bottom:3px;">Max Inactivity Window (Minutes)</label>
                         <input type="number" id="tc-st-cfg-action-min" min="5" max="1440" style="width:100%; box-sizing:border-box; height:22px; background:#0d0d0d; border:1px solid #333; color:#fff; font-size:11px; padding:0 6px; border-radius:3px;" />
                         <span style="font-size:10px; color:#777; display:block; margin-top:2px;">Default: 120 mins (2h). Filters out idle buyers.</span>
+                    </div>
+                    <div>
+                        <label for="tc-st-cfg-buyers-to-show" style="font-size:11px; color:#aaa; display:block; margin-bottom:3px;">Buyers to show</label>
+                        <input type="number" id="tc-st-cfg-buyers-to-show" min="1" max="10" step="1" style="width:100%; box-sizing:border-box;" />
+                        <span style="font-size:11px; color:#aaa; display:block; margin-top:2px;">Initial results: 1-10, default 3. Show more reveals the rest without a new search.</span>
+                        <span id="tc-st-buyers-to-show-error" role="status" aria-live="polite" style="color:#ffadad; font-size:11px;"></span>
                     </div>
                     <div style="display:flex; flex-direction:column; justify-content:flex-end;">
                         <label style="cursor:pointer; display:flex; align-items:center; justify-content:space-between; font-size:11px; color:#bbbbbb;">
@@ -1506,6 +1533,7 @@
         panel.querySelector('#tc-st-cfg-api-key').value = cfg.apiKey;
         panel.querySelector('#tc-st-cfg-te-key').value = cfg.teApiKey;
         panel.querySelector('#tc-st-cfg-action-min').value = cfg.lastActionMinutes;
+        panel.querySelector('#tc-st-cfg-buyers-to-show').value = cfg.buyersToShow;
         [1, 2, 3].forEach((index) => {
             panel.querySelector(`#tc-st-preferred-${index}`).value = cfg.preferredTraderIds[index - 1] ?? '';
         });
@@ -1586,6 +1614,8 @@
             actionMinInput.value = String(Math.min(1440, Math.max(5, Number.parseInt(actionMinInput.value, 10) || 120)));
             saveCurrentConfig();
         });
+        const buyersToShowInput = panel.querySelector('#tc-st-cfg-buyers-to-show');
+        buyersToShowInput.addEventListener('change', saveCurrentConfig);
 
         function saveCurrentConfig() {
             let config;
@@ -1599,6 +1629,9 @@
                 return;
             }
             try {
+                const buyersToShow = validateBuyersToShow(buyersToShowInput.value.trim());
+                buyersToShowInput.value = String(buyersToShow);
+                panel.querySelector('#tc-st-buyers-to-show-error').textContent = '';
                 config = {
                     apiKey: apiKeyInput.value.trim(),
                     teApiKey: teKeyInput.value.trim(),
@@ -1609,10 +1642,16 @@
                     consolidationBoost: panel.querySelector('#rng-cl-b').value,
                     activeOnly: chkActive.checked,
                     lastActionMinutes: actionMinInput.value,
+                    buyersToShow,
                     preferredTraderIds
                 };
                 saveConfig(config);
             } catch (error) {
+                if (error.message.startsWith('Buyers to show')) {
+                    panel.querySelector('#tc-st-buyers-to-show-error').textContent = error.message;
+                    reportStatus('Settings were not saved. Correct the buyers to show value.');
+                    return;
+                }
                 console.error('[Smart Trader] Settings could not be saved:', error.message);
                 reportStatus('Settings could not be saved. Check userscript storage permissions.');
                 return;
@@ -2120,7 +2159,7 @@
         return tradeLink;
     }
 
-    function renderPreferredTraders(items, traderMap, preferredTraderIds, cardsDeck) {
+    function renderPreferredTraders(items, traderMap, preferredTraderIds, cardsDeck, displayedTrades = []) {
         if (preferredTraderIds.length === 0) return;
 
         const heading = document.createElement('div');
@@ -2132,15 +2171,41 @@
         const explanation = document.createElement('p');
         explanation.style.cssText = 'font-size:11px; line-height:1.4; color:#aaa; margin:0 0 8px;';
         explanation.textContent =
-            'Prices compare with the highest loaded offer per item, before filters. Preferred offers and live status are not verified; check before trading.';
+            'Preferred prices compare with the highest loaded offer per item before filters; best eligible buyers use filtered offers. Preferred prices and live status are not verified; check before trading.';
         cardsDeck.appendChild(explanation);
 
+        const alreadyShown = document.createElement('details');
+        const summary = document.createElement('summary');
+        summary.textContent = 'Preferred comparisons for buyers shown above';
+        alreadyShown.appendChild(summary);
+        let hasAlreadyShown = false;
         preferredTraderIds.forEach((traderId) => {
             const card = document.createElement('div');
             card.className = 'tc-st-trade-card';
             fillPreferredTraderCard(card, traderId, items, traderMap);
-            cardsDeck.appendChild(card);
+            const displayedTrade = displayedTrades.find((trade) => getTraderId(trade.trader) === traderId);
+            const offers = getPreferredOffers(traderId, items);
+            const matchesDisplayedTrade =
+                displayedTrade &&
+                isFreshMarketplaceResult(preferredPricelists.get(traderId)) &&
+                offers.every((offer) => {
+                    const entry = displayedTrade.items.find((tradeItem) => tradeItem.item.id === offer.item.id);
+                    return (
+                        entry &&
+                        offer.price > 0 &&
+                        !offer.stale &&
+                        offer.price === entry.unitPrice &&
+                        !(offer.quote?.bulkThreshold && offer.quote.bulkBuyPrice)
+                    );
+                });
+            if (matchesDisplayedTrade) {
+                alreadyShown.appendChild(card);
+                hasAlreadyShown = true;
+            } else {
+                cardsDeck.appendChild(card);
+            }
         });
+        if (hasAlreadyShown) cardsDeck.appendChild(alreadyShown);
     }
 
     function findKnownTraderName(traderId) {
@@ -2202,7 +2267,7 @@
         return (
             `${prefix}; ` +
             `${sign}${formatMoney(Math.abs(difference))} each (${sign}${formatMoney(Math.abs(difference * item.sellQty))} total, ` +
-            `${percentage.toFixed(1)}%) vs best loaded offer ${formatMoney(bestPrice)}.`
+            `${percentage.toFixed(1)}%) vs highest loaded offer before filters ${formatMoney(bestPrice)}.`
         );
     }
 
@@ -2317,7 +2382,15 @@
         });
     }
 
-    function renderTradeCards(groupedTrades, unassignedItems, cardsDeck) {
+    function renderTradeCards(
+        groupedTrades,
+        unassignedItems,
+        cardsDeck,
+        preferredTraderIds = [],
+        singleItemBuyers = false,
+        startIndex = 0,
+        benchmarkLabel = 'best eligible'
+    ) {
         groupedTrades.forEach((trade, index) => {
             const trader = trade.trader;
             const traderId = getTraderId(trader);
@@ -2332,7 +2405,12 @@
 
             const tradeNumber = document.createElement('span');
             tradeNumber.style.cssText = 'font-size:13px; font-weight:bold; color:#ffffff;';
-            tradeNumber.textContent = `Trade ${index + 1}: `;
+            const position = index + startIndex;
+            tradeNumber.textContent = singleItemBuyers
+                ? position === 0
+                    ? 'Best eligible buyer: '
+                    : `Buyer ${position + 1}: `
+                : `Trade ${position + 1}: `;
             traderDetails.appendChild(tradeNumber);
 
             if (traderId) {
@@ -2351,6 +2429,11 @@
                 traderName.className = 'tc-st-trader-link';
                 traderName.textContent = getTraderName(trader);
                 tradeNumber.appendChild(traderName);
+            }
+            if (preferredTraderIds.includes(traderId)) {
+                traderDetails.appendChild(
+                    createBadge('Preferred trader', 'tc-st-badge-preferred', 'This player ID is in your preferred trader settings.')
+                );
             }
 
             const upvotes = trader.rating.upvotes;
@@ -2426,13 +2509,16 @@
 
                 const priceBadge = document.createElement('span');
                 priceBadge.style.cssText = entry.isBestFit
-                    ? 'color:#85b922; font-size:10px; font-weight:bold; margin-left:4px;'
-                    : 'color:#e05252; font-size:10px; font-weight:bold; margin-left:4px;';
+                    ? 'color:#b4da78; font-size:11px; font-weight:bold; margin-left:4px;'
+                    : 'color:#ffadad; font-size:11px; font-weight:bold; margin-left:4px;';
                 if (entry.isBestFit) {
-                    priceBadge.textContent = '(Best eligible)';
-                    priceBadge.title = 'Highest eligible fresh base-price offer among the loaded candidates.';
+                    priceBadge.textContent = benchmarkLabel === 'best eligible' ? '(Best eligible)' : '(At price-filter benchmark)';
+                    priceBadge.title =
+                        benchmarkLabel === 'best eligible'
+                            ? 'Highest eligible fresh base-price offer among the loaded candidates.'
+                            : 'Highest reputation-qualified loaded offer, or highest loaded offer if none qualify.';
                 } else {
-                    priceBadge.textContent = `(${entry.diffPct.toFixed(1)}%)`;
+                    priceBadge.textContent = `(${Math.abs(entry.diffPct).toFixed(1)}% below ${benchmarkLabel})`;
                     priceBadge.title = `Offer difference: ${formatMoney(Math.abs(entry.diffCashUnit))} each, ${formatMoney(Math.abs(entry.diffCashTotal))} total, compared with ${formatMoney(entry.maxPrice)}.`;
                 }
                 itemSummary.appendChild(priceBadge);
@@ -2445,10 +2531,12 @@
             });
             card.appendChild(itemList);
 
-            const subtotal = document.createElement('div');
-            subtotal.style.cssText = 'text-align:right; margin-top:6px; font-size:13px; font-weight:bold;';
-            subtotal.textContent = `Trade subtotal: ${formatMoney(trade.total)}`;
-            card.appendChild(subtotal);
+            if (trade.items.length > 1) {
+                const subtotal = document.createElement('div');
+                subtotal.style.cssText = 'text-align:right; margin-top:6px; font-size:13px; font-weight:bold;';
+                subtotal.textContent = `Trade subtotal: ${formatMoney(trade.total)}`;
+                card.appendChild(subtotal);
+            }
             cardsDeck.appendChild(card);
         });
 
@@ -2519,8 +2607,11 @@
         });
     }
 
-    function renderBuyerAlternatives(result, items, preferredTraderIds, cardsDeck) {
-        renderFullBasketBuyers(result, items, preferredTraderIds, cardsDeck);
+    function renderBuyerAlternatives(result, items, config, traderMap, cardsDeck) {
+        const { preferredTraderIds } = config;
+        const displayedTrades = renderFullBasketBuyers(result, items, preferredTraderIds, config.buyersToShow, cardsDeck);
+        renderPreferredTraders(items, traderMap, preferredTraderIds, cardsDeck, displayedTrades);
+        if (items.length === 1) return;
         if (result.partialBaskets.length > 0) {
             appendAnalysisMessage(cardsDeck, 'Partial baskets (not full-basket recommendations)', true);
             result.partialBaskets.forEach((basket) => {
@@ -2533,27 +2624,62 @@
             });
         }
         appendAnalysisMessage(cardsDeck, `Per-item alternatives: ${formatMoney(result.perItemTotal)} base estimate`, true);
-        renderTradeCards(result.perItemGrouped, result.perItemUnassigned, cardsDeck);
+        renderTradeCards(result.perItemGrouped, result.perItemUnassigned, cardsDeck, preferredTraderIds);
         appendAnalysisMessage(cardsDeck, 'Optional consolidation comparison', true);
         const consolidatedTotal = result.grouped.reduce((total, trade) => total + trade.total, 0);
         appendAnalysisMessage(
             cardsDeck,
             `Configured cluster bonus: ${formatMoney(consolidatedTotal)}; ${formatMoney(Math.max(0, result.perItemTotal - consolidatedTotal))} less than the best loaded per-item assignments. The grouping bonus is not cash revenue.`
         );
-        renderTradeCards(result.grouped, result.unassigned, cardsDeck);
+        renderTradeCards(result.grouped, result.unassigned, cardsDeck, preferredTraderIds, false, 0, 'price-filter benchmark');
     }
 
-    function renderFullBasketBuyers(result, items, preferredTraderIds, cardsDeck) {
-        appendAnalysisMessage(cardsDeck, 'Full-basket buyers', true);
+    function renderFullBasketBuyers(result, items, preferredTraderIds, buyersToShow, cardsDeck) {
+        const singleItem = items.length === 1;
+        appendAnalysisMessage(cardsDeck, singleItem ? 'Top buyers' : 'Full-basket buyers', true);
         if (result.baskets.length > 0) {
-            renderTradeCards(result.baskets, [], cardsDeck);
+            const initial = result.baskets.slice(0, buyersToShow);
+            const count = document.createElement('p');
+            count.textContent = `Showing ${initial.length} of ${result.baskets.length} eligible buyers.`;
+            count.style.cssText = 'font-size:12px; line-height:1.4; margin:4px 0 8px;';
+            cardsDeck.appendChild(count);
+            renderTradeCards(initial, [], cardsDeck, preferredTraderIds, singleItem);
+            if (initial.length < result.baskets.length) {
+                const moreButton = document.createElement('button');
+                moreButton.type = 'button';
+                moreButton.className = 'tc-st-btn';
+                moreButton.textContent = `Show more (${result.baskets.length - initial.length})`;
+                const moreCards = document.createElement('div');
+                moreButton.addEventListener(
+                    'click',
+                    () => {
+                        renderTradeCards(
+                            result.baskets.slice(initial.length),
+                            [],
+                            moreCards,
+                            preferredTraderIds,
+                            singleItem,
+                            initial.length
+                        );
+                        count.textContent = `Showing ${result.baskets.length} of ${result.baskets.length} eligible buyers.`;
+                        moreButton.hidden = true;
+                    },
+                    { once: true }
+                );
+                cardsDeck.appendChild(moreButton);
+                cardsDeck.appendChild(moreCards);
+            }
+            return initial;
         } else {
             appendAnalysisMessage(
                 cardsDeck,
-                `No single eligible trader has fresh, filter-matching offers for all ${items.length} selected items.`
+                singleItem
+                    ? 'No eligible buyers have fresh offers matching the selected filters.'
+                    : `No single eligible trader has fresh, filter-matching offers for all ${items.length} selected items.`
             );
-            renderMostCoveredTrader(items, result.partialBaskets, preferredTraderIds, cardsDeck);
+            if (!singleItem) renderMostCoveredTrader(items, result.partialBaskets, preferredTraderIds, cardsDeck);
         }
+        return [];
     }
 
     function renderMostCoveredTrader(items, partialBaskets, preferredTraderIds, cardsDeck) {
@@ -2731,8 +2857,7 @@
             });
             if (currentGeneration !== analysisGeneration) return;
 
-            renderBuyerAlternatives(result, items, config.preferredTraderIds, cardsDeck);
-            renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck);
+            renderBuyerAlternatives(result, items, config, traderMap, cardsDeck);
             renderMarketplaceEvidence(items, traderMap, cardsDeck, acquisition.message);
             if (result.grouped.length === 0) {
                 const emptyMessage = document.createElement('p');
@@ -2744,11 +2869,20 @@
             }
 
             const totalYield = result.grouped.reduce((sum, trade) => sum + trade.total, 0);
-            const summary = [
-                `Analysis complete: ${result.baskets.length} full-basket buyer(s) among loaded eligible offers.`,
-                `Per-item base estimate: ${formatMoney(result.perItemTotal)}. Consolidation estimate: ${formatMoney(totalYield)}.`,
-                acquisition.message
-            ];
+            const summary =
+                items.length === 1
+                    ? [
+                          `Analysis complete: ${result.baskets.length} eligible buyer(s) among loaded offers.`,
+                          result.baskets.length > 0
+                              ? `Best eligible base estimate: ${formatMoney(result.perItemTotal)}.`
+                              : 'No eligible base-price estimate is available.',
+                          acquisition.message
+                      ]
+                    : [
+                          `Analysis complete: ${result.baskets.length} full-basket buyer(s) among loaded eligible offers.`,
+                          `Per-item base estimate: ${formatMoney(result.perItemTotal)}. Consolidation estimate: ${formatMoney(totalYield)}.`,
+                          acquisition.message
+                      ];
             if (sourceErrors.size > 0) {
                 summary.push('Marketplace data may be incomplete; see Marketplace details.');
             }

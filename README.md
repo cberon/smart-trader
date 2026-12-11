@@ -16,10 +16,10 @@ Torn City Smart Trader adds item selection and buyer-analysis controls to the To
 - Filter candidate traders by offer price, rating, upvotes, and recent activity.
 - Apply a configurable grouping bonus to favor consolidating items with the same trader.
 - Rank fully covered single-buyer baskets first, with quantity-weighted per-item alternatives.
-- Display consolidation as a separate comparison, including its revenue difference from per-item assignments.
+- Display consolidation as a separate comparison for multiple items, including its revenue difference from per-item assignments.
 - Preserve provider observations rather than merging traders by display name or discarding a higher quote from another source.
 - Show data age, possible result truncation, unavailable reputation/activity, stale estimates, and provider failures.
-- Compare offers from up to three preferred Weav3r traders and open a separate trade for each.
+- Highlight preferred traders in ranked results and compare offers from up to three preferred Weav3r traders.
 - Copy item names and quantities or open Torn's native trade page for a recommended trader.
 - Prefill the trade description on Torn's start-trade page when you click **Start Trade**. Single-item notes show the item subtotal, while multi-item notes also repeat the item details and append the grand total, for example `5x Stingray Plushie: $5,832 each | $29,160; 18x Wolverine Plushie: $5,441 each | $97,938 ||  5x Stingray Plushie: $5,832 each | $29,160; 18x Wolverine Plushie: $5,441 each | $97,938 || $127,098`. The description is only typed into the field; you still review and submit the trade yourself.
 - Save settings using userscript-manager storage, with a Torn PDA-compatible localStorage fallback.
@@ -27,6 +27,8 @@ Torn City Smart Trader adds item selection and buyer-analysis controls to the To
 The **Find Best Buyers** action first loads missing or expired marketplace data, then analyzes it. It makes no requests when the relevant results are fresh in cache. The userscript targets `https://www.torn.com/item.php*` and, for the description prefill only, `https://www.torn.com/trade.php*`. It is in [src/smart-trader.user.js](src/smart-trader.user.js). Third-party listing sources are Weav3r and TornExchange.
 
 Recommendations are **best among loaded eligible offers**, not a guarantee of the best buyer across Torn. Weav3r exposes a filtered buyer population and caps per-item results; a sponsored row is not necessarily the best offer. TornExchange's bulk endpoint exposes at most three buyers per item. Full-basket ranking honors the same per-item price, reputation and activity filters as other recommendations. If no buyer covers every selected item under those filters, the script says so, identifies the trader with the broadest loaded price coverage, and names the selected items missing from that trader's data. Preferred-trader comparison prices can contribute to this coverage summary, but they are not treated as eligible offers.
+
+For one selected item, results show top buyers without repeating the per-item and consolidation comparisons. The initial buyer list defaults to three; **Show more** reveals the remaining loaded results without another request. Preferred comparisons follow the initial buyer list. Matching comparisons for preferred buyers already shown are collapsed but remain available for pricelist refreshes. Different prices, bulk-price notices, and pricelist failures remain visible.
 
 Item results, preferred pricelists, and TornExchange listings expire locally after five minutes. The next search refreshes expired data. If a Weav3r item response is already expired, that user-started search retries the item once with HTTP caching disabled, within the same request cap and Stop Search controls. It does not retry failed requests or HTTP 429 responses. If offers remain outdated or unavailable, a short notice replaces recommendations; expand **Marketplace details** for data ages, warnings and stale estimates. Outdated prices never qualify as recommendations. Individual refresh buttons still make one request per click.
 
@@ -51,6 +53,7 @@ The script requires the permissions listed in its metadata: cross-origin request
 - **Cluster Bonus** affects only the separate consolidation comparison; it does not change the full-basket or highest per-item payout ranking.
 - **Active in Torn** filters by known recent activity and checks current travel status through the Torn API. Unknown status is excluded rather than assumed active.
 - **Max Inactivity Window** sets the activity lookback period.
+- **Buyers to show** controls how many ranked buyers initially appear, from 1 to 10. An empty value defaults to 3; **Show more** reveals all remaining loaded buyers.
 - **Query TornExchange** enables or disables its optional listing source. When enabled with a key, Find Best Buyers loads its bulk listings if the cache is stale; the separate Settings button remains available for manual refresh.
 - **Preferred Weav3r traders** accepts up to three unique Torn player IDs. Find Best Buyers loads their missing or expired pricelists alongside item offers. Comparisons show per-item and quantity-adjusted differences, even when filters would exclude a trader. They do not verify live status or indicate that a trader is eligible, and missing or failed lookups are shown separately. A newer fresh pricelist takes precedence over an older item quote for that preferred comparison. Pricelist prices are labelled "(Weav3r pricelist)"; only fresh prices are included in the trader's trade note. Individual **Load pricelist** buttons remain available for refreshes.
 

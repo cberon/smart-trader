@@ -32,10 +32,12 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         handleBuyerAnalysisAction,
         acquireMarketplaceDataForAnalysis,
         buildTradeNote,
+        createTradeLink,
         takePendingTradeNote,
         getTradeStartTarget,
         findTradeDescriptionInput,
         fillTradeDescription,
+        initTradePagePrefill,
         createCopyNoteButton,
         fetchWeav3rPricelist,
         loadPreferredPricelist,
@@ -83,8 +85,9 @@ function createHarness(storageEntries = {}, elements = {}) {
     const document = {
         readyState: 'loading',
         addEventListener() {},
-        createElement() {
+        createElement(tagName) {
             return {
+                tagName: tagName.toUpperCase(),
                 textContent: '',
                 style: {},
                 children: [],
@@ -608,7 +611,7 @@ test('a loaded Weav3r offer produces a trade recommendation without another mark
     const card = cardsDeck.children.find((child) => child.className === 'tc-st-trade-card');
     assert.equal(
         card.children[0].children[1].children.find((child) => child.href).href,
-        'https://www.torn.com/trade.php#step=start&userID=123'
+        'https://www.torn.com/trade.php#step=start&userID=123&description=3x%20Test%20item%3A%20%24100%20each%20%7C%20%24300'
     );
     assert.equal(card.children[2].textContent, 'Trade subtotal: $300');
 });
@@ -754,6 +757,182 @@ test('Find Best Buyers loads missing item offers, preferred pricelists, and enab
     assert.match(status.textContent, /Reused fresh TornExchange listings/);
 });
 
+test('a long-idle search retries an already-expired provider response once and reuses fresh preferred prices', async () => {
+    const status = makeElement();
+    const deck = makeElement();
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_active_only: 'false',
+            tc_smart_trader_tc_preferred_trader_ids: JSON.stringify([123, 456, 789])
+        },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': deck
+        }
+    );
+    const now = 1700000000000;
+    context.Date = { now: () => now };
+    const quote = { player_id: 123, price: 100, rating: { upvotes: 20, downvotes: 0, total: 20 } };
+    api.selectedItems.set(42, { id: 42, name: 'Cough Syrup', sellQty: 1 });
+    api.weav3rResults.set(42, { status: 'success', timestamp: now - 900000, traders: [quote] });
+    for (const traderId of [123, 456, 789]) {
+        api.preferredPricelists.set(traderId, { status: 'success', timestamp: now, prices: new Map() });
+    }
+    const requests = [];
+    context.GM_xmlhttpRequest = (options) => {
+        requests.push(options);
+        if (requests.length === 2) assert.match(status.textContent, /Retrying expired Weav3r offers for Cough Syrup/);
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify({
+                item_id: 42,
+                total_count: 1,
+                generated_at: (now - (requests.length === 1 ? 900000 : 0)) / 1000,
+                traders: [quote]
+            })
+        });
+    };
+
+    await api.runBuyerAnalysis();
+
+    assert.equal(requests.length, 2);
+    assert.equal(requests[0].url, requests[1].url);
+    assert.equal(requests[0].nocache, false);
+    assert.equal(requests[1].nocache, true);
+    assert.equal(api.weav3rRequestTimes.length, 2);
+    assert.equal(api.getItemTraders(42, {}).traders.length, 1);
+    assert.ok(deck.children.some((child) => child.className === 'tc-st-trade-card'));
+    assert.match(status.textContent, /Analysis complete/);
+    assert.match(status.textContent, /reused 3 fresh Weav3r/);
+
+    await api.runBuyerAnalysis();
+    assert.equal(requests.length, 2, 'fresh retried offers should be reused');
+});
+
+test('persistently expired provider offers stop after one retry and keep verbose evidence collapsed', async () => {
+    const status = makeElement();
+    const deck = makeElement();
+    const { api, context } = createHarness(
+        { tc_smart_trader_tc_active_only: 'false' },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': deck
+        }
+    );
+    const now = 1700000000000;
+    context.Date = { now: () => now };
+    api.selectedItems.set(42, { id: 42, name: 'Cough Syrup', sellQty: 1 });
+    let requests = 0;
+    context.GM_xmlhttpRequest = (options) => {
+        requests += 1;
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify({
+                generated_at: (now - 900000) / 1000,
+                total_count: 70,
+                traders: Array.from({ length: 70 }, (_, index) => ({ player_id: index + 1, price: 100 }))
+            })
+        });
+    };
+
+    await api.runBuyerAnalysis();
+
+    assert.equal(requests, 2);
+    assert.equal(api.getItemTraders(42, {}).traders.length, 0);
+    assert.equal(
+        deck.children.some((child) => child.className === 'tc-st-trade-card'),
+        false
+    );
+    assert.ok(status.textContent.length < 180);
+    assert.match(deck.children[0].textContent, /Try Find Best Buyers again shortly/);
+    assert.ok(deck.children.map((child) => child.textContent).join(' ').length < 400);
+    const details = deck.children.find((child) => child.tagName === 'DETAILS');
+    assert.ok(details);
+    assert.ok(!details.open);
+    assert.match(details.children[0].textContent, /Marketplace details/);
+    assert.ok(details.children.some((child) => child.textContent.includes('Stale/failed-refresh estimates')));
+    assert.ok(details.children.some((child) => child.textContent.includes('provider generated 15m ago')));
+    assert.ok(details.children.some((child) => child.textContent.includes('Weav3r returned expired offers for 1 item(s)')));
+    assert.equal(context.timers.size, 0, 'stale responses must not schedule background refreshes');
+});
+
+test('the stale-offer retry respects the rolling request cap and Stop Search', async () => {
+    const status = makeElement();
+    const { api, context } = createHarness(
+        { tc_smart_trader_tc_active_only: 'false' },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': makeElement()
+        }
+    );
+    const now = 1700000000000;
+    context.Date = { now: () => now };
+    api.weav3rRequestTimes.push(...Array(9).fill(now));
+    api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
+    let requests = 0;
+    context.GM_xmlhttpRequest = (options) => {
+        requests += 1;
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify({ generated_at: (now - 900000) / 1000, traders: [] })
+        });
+    };
+
+    const analysis = api.runBuyerAnalysis();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(requests, 1);
+    assert.match(status.textContent, /10-request Weav3r cap is reached/);
+    api.handleBuyerAnalysisAction();
+    await analysis;
+
+    assert.equal(requests, 1);
+    assert.match(status.textContent, /Search cancelled/);
+    assert.equal(context.timers.size, 0);
+});
+
+test('a failed stale-offer retry preserves stale evidence and stops on HTTP 429', async () => {
+    for (const responseStatus of [503, 429]) {
+        const status = makeElement();
+        const { api, context } = createHarness(
+            { tc_smart_trader_tc_active_only: 'false' },
+            {
+                'tc-st-btn-run': makeElement(),
+                'tc-st-results-container': makeElement(),
+                'tc-st-results-status': status,
+                'tc-st-cards-deck': makeElement()
+            }
+        );
+        api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
+        if (responseStatus === 429) api.selectedItems.set(43, { id: 43, name: 'B', sellQty: 1 });
+        const requests = [];
+        context.GM_xmlhttpRequest = (options) => {
+            requests.push(options.url);
+            options.onload({
+                status: requests.length === 1 ? 200 : responseStatus,
+                responseText: JSON.stringify({
+                    generated_at: Math.floor(Date.now() / 1000) - 900,
+                    traders: [{ player_id: 123, price: 100 }]
+                })
+            });
+        };
+
+        await api.runBuyerAnalysis();
+
+        assert.equal(requests.length, 2);
+        assert.equal(requests[0], requests[1]);
+        const data = api.getItemTraders(42, {});
+        assert.equal(data.traders.length, 0);
+        assert.equal(data.staleOffers.length, 1);
+        assert.match(data.errors.join(' '), new RegExp(`HTTP ${responseStatus}`));
+    }
+});
+
 test('Stop Search finishes the active lookup but starts no further marketplace requests', async () => {
     const status = makeElement();
     const { api, context } = createHarness(
@@ -785,6 +964,7 @@ test('Stop Search finishes the active lookup but starts no further marketplace r
         status: 200,
         responseText: JSON.stringify({
             item_id: 42,
+            generated_at: Math.floor(Date.now() / 1000) - 900,
             traders: [
                 {
                     player_id: 123,
@@ -937,7 +1117,7 @@ test('preferred comparisons use Weav3r prices and highest loaded offer without f
     assert.equal(card.children[0].children[0].textContent, '<Trader> [123]');
     assert.equal(
         card.children[0].children[1].children.find((child) => child.href).href,
-        'https://www.torn.com/trade.php#step=start&userID=123'
+        'https://www.torn.com/trade.php#step=start&userID=123&description=3x%20Item%20A%3A%20%2490%20each%20%7C%20%24270'
     );
     assert.match(card.children[1].textContent, /\$90 each; -\$10 each \(-\$30 total, -10\.0%\)/);
     assert.match(card.children[2].textContent, /No Weav3r offer found/);
@@ -1153,7 +1333,14 @@ test('trade note matches the Torn trade description format', () => {
             { quantity: 3, name: 'Bad Price', unitPrice: NaN },
             { quantity: 1, name: 'Feathery Hotel Coupon', unitPrice: 12500000 }
         ]),
-        '2x Xanax: $830,000 each | $1,660,000; 1x Feathery Hotel Coupon: $12,500,000 each | $12,500,000'
+        '2x Xanax: $830,000 each | $1,660,000; 1x Feathery Hotel Coupon: $12,500,000 each | $12,500,000 ||  2x Xanax: $830,000 each | $1,660,000; 1x Feathery Hotel Coupon: $12,500,000 each | $12,500,000 || $14,160,000'
+    );
+    assert.equal(
+        api.buildTradeNote([
+            { quantity: 5, name: 'Stingray Plushie', unitPrice: 5832 },
+            { quantity: 18, name: 'Wolverine Plushie', unitPrice: 5441 }
+        ]),
+        '5x Stingray Plushie: $5,832 each | $29,160; 18x Wolverine Plushie: $5,441 each | $97,938 ||  5x Stingray Plushie: $5,832 each | $29,160; 18x Wolverine Plushie: $5,441 each | $97,938 || $127,098'
     );
 });
 
@@ -1459,7 +1646,8 @@ test('analysis renders basket rankings and stale evidence after a failed automat
     assert.equal(deck.children.filter((child) => child.className === 'tc-st-trade-card').length, 3);
     api.weav3rResults.set(42, { status: 'success', timestamp: now - 300000, traders: [quote], totalCount: 1 });
     await api.runBuyerAnalysis();
-    assert.ok(deck.children.some((child) => child.textContent.includes('Stale/failed-refresh estimates')));
+    const details = deck.children.find((child) => child.tagName === 'DETAILS');
+    assert.ok(details.children.some((child) => child.textContent.includes('Stale/failed-refresh estimates')));
     assert.equal(
         deck.children.some((child) => child.className === 'tc-st-trade-card'),
         false
@@ -1552,7 +1740,9 @@ test('failed marketplace refresh removes displayed trade cards and leaves only s
         );
         await api.runBuyerAnalysis();
         assert.ok(
-            deck.children.some((child) => child.textContent.includes('Stale/failed-refresh estimates')),
+            deck.children
+                .find((child) => child.tagName === 'DETAILS')
+                .children.some((child) => child.textContent.includes('Stale/failed-refresh estimates')),
             provider
         );
         assert.equal(
@@ -1627,6 +1817,77 @@ test('trade start target reads the trader only from the start step', () => {
     assert.equal(api.getTradeStartTarget({ hash: '', search: '?step=start&userID=12' }), 12);
     assert.equal(api.getTradeStartTarget({ hash: '#step=view&ID=99', search: '' }), null);
     assert.equal(api.getTradeStartTarget({ hash: '#step=start&userID=abc', search: '' }), null);
+});
+
+test('start trade links carry independent notes into new tabs without shared storage', () => {
+    const sourceTab = createHarness();
+    const firstNote = '2x A & B #1: $10 each | $20';
+    const firstLink = sourceTab.api.createTradeLink(123, firstNote);
+    const secondLink = sourceTab.api.createTradeLink(456, '1x Other: $5 each | $5');
+    const firstLocation = new URL(firstLink.href);
+    const secondLocation = new URL(secondLink.href);
+    assert.equal(firstLocation.search, '');
+    assert.equal(new URLSearchParams(firstLocation.hash.slice(1)).get('description'), firstNote);
+    assert.equal(new URLSearchParams(secondLocation.hash.slice(1)).get('description'), '1x Other: $5 each | $5');
+    assert.equal(firstLink.target, '_blank');
+
+    const destinationTab = createHarness();
+    const input = new destinationTab.context.HTMLTextAreaElement();
+    destinationTab.context.location = firstLocation;
+    destinationTab.context.document.querySelector = (selector) => (selector === '.init-trade .inputs textarea' ? input : null);
+    destinationTab.api.initTradePagePrefill();
+
+    assert.equal(input.value, firstNote);
+    assert.deepEqual(
+        input.events.map((event) => event.type),
+        ['input', 'change', 'keyup']
+    );
+});
+
+test('trade prefill waits for the description field and leaves user-entered text intact', () => {
+    for (const existingText of ['', 'My note']) {
+        const { api, context } = createHarness();
+        const input = new context.HTMLTextAreaElement();
+        let available = false;
+        let observer;
+        context.location = new URL('https://www.torn.com/trade.php#step=start&userID=123&description=Prepared+note');
+        context.document.body = {};
+        context.document.querySelector = () => (available ? input : null);
+        context.MutationObserver = class {
+            constructor(callback) {
+                this.callback = callback;
+                observer = this;
+            }
+            observe() {}
+            disconnect() {
+                this.disconnected = true;
+            }
+        };
+
+        api.initTradePagePrefill();
+        assert.equal(input.value, '');
+        input.value = existingText;
+        available = true;
+        observer.callback();
+        assert.equal(input.value, existingText || 'Prepared note');
+        assert.equal(input.events.length, existingText ? 0 : 3);
+        assert.equal(observer.disconnected, true);
+        assert.equal(context.timers.size, 0);
+    }
+});
+
+test('trade prefill supports a pending note saved by an earlier version', () => {
+    const key = 'tc_smart_trader_pendingTradeNote';
+    const pending = JSON.stringify({ traderId: '123', note: 'Previously saved note', createdAt: Date.now() });
+    const { api, context } = createHarness({ [key]: pending });
+    const input = new context.HTMLTextAreaElement();
+    context.location = new URL('https://www.torn.com/trade.php#step=start&userID=123');
+    context.document.querySelector = () => input;
+
+    api.initTradePagePrefill();
+
+    assert.equal(input.value, 'Previously saved note');
+    assert.equal(api.takePendingTradeNote(123), '');
 });
 
 test('trade description fill sets an empty field and raises the events Torn listens for', () => {

@@ -345,7 +345,7 @@
         if (message) reportStatus(message);
     }
 
-    function httpGet(url, provider, timeoutMs = REQUEST_TIMEOUT_MS, activeRequests = null, { allowArray = false } = {}) {
+    function httpGet(url, provider, timeoutMs = REQUEST_TIMEOUT_MS, activeRequests = null, { allowArray = false, nocache = false } = {}) {
         if (typeof GM_xmlhttpRequest !== 'function') {
             return Promise.reject(new Error(`${provider} requests are unavailable in this userscript manager.`));
         }
@@ -370,6 +370,7 @@
                 requestHandle = GM_xmlhttpRequest({
                     method: 'GET',
                     url,
+                    nocache,
                     timeout: timeoutMs,
                     headers: { Accept: 'application/json' },
                     onload: (response) => {
@@ -495,11 +496,11 @@
         }
     }
 
-    async function fetchWeav3rTraders(itemId) {
+    async function fetchWeav3rTraders(itemId, { nocache = false } = {}) {
         if (!toPositiveId(itemId)) throw new Error('Invalid item ID for Weav3r lookup.');
 
         const url = `https://weav3r.dev/api/marketplace/${itemId}/traders`;
-        const response = await httpGet(url, 'Weav3r');
+        const response = await httpGet(url, 'Weav3r', REQUEST_TIMEOUT_MS, null, { nocache });
         if (!Array.isArray(response.traders)) {
             throw new Error('Weav3r response did not include a traders list.');
         }
@@ -1940,6 +1941,7 @@
         const cachedPricelistCount = config.preferredTraderIds.length - pricelistTasks.length;
         const queue = { cancelled: false, wake: null, waitingForRateLimit: false };
         let loadedItemCount = 0;
+        let staleItemCount = 0;
         let loadedPricelistCount = 0;
         let failedWeav3rCount = 0;
         let rateLimited = false;
@@ -1958,15 +1960,22 @@
                 if (statusElement) {
                     statusElement.textContent =
                         task.type === 'item'
-                            ? `Loading Weav3r offers for ${task.item.name} (${index + 1}/${tasks.length}). Click Stop Search to stop after this request.`
+                            ? `${task.retry ? 'Retrying expired' : 'Loading'} Weav3r offers for ${task.item.name} (${index + 1}/${tasks.length}). Click Stop Search to stop after this request.`
                             : `Loading Weav3r pricelist for trader ${task.traderId} (${index + 1}/${tasks.length}). Click Stop Search to stop after this request.`;
                 }
 
                 try {
                     if (task.type === 'item') {
-                        const result = await fetchWeav3rTraders(task.item.id);
-                        weav3rResults.set(task.item.id, { ...result, status: 'success', timestamp: Date.now() });
-                        loadedItemCount += 1;
+                        const result = await fetchWeav3rTraders(task.item.id, { nocache: Boolean(task.retry) });
+                        const storedResult = { ...result, status: 'success', timestamp: Date.now() };
+                        weav3rResults.set(task.item.id, storedResult);
+                        if (isFreshMarketplaceResult(storedResult)) {
+                            loadedItemCount += 1;
+                        } else if (!task.retry && !queue.cancelled) {
+                            tasks.splice(index + 1, 0, { ...task, retry: true });
+                        } else {
+                            staleItemCount += 1;
+                        }
                     } else {
                         const prices = await fetchWeav3rPricelist(task.traderId);
                         preferredPricelists.set(task.traderId, { status: 'success', prices, timestamp: Date.now() });
@@ -2008,6 +2017,8 @@
 
             const summary = [];
             if (loadedItemCount > 0) summary.push(`Loaded ${loadedItemCount} Weav3r item result(s)`);
+            if (staleItemCount > 0)
+                summary.push(`Weav3r returned expired offers for ${staleItemCount} item(s); excluded from recommendations`);
             if (loadedPricelistCount > 0) summary.push(`loaded ${loadedPricelistCount} preferred pricelist(s)`);
             if (cachedItemCount + cachedPricelistCount > 0) {
                 summary.push(`reused ${cachedItemCount + cachedPricelistCount} fresh Weav3r result(s)`);
@@ -2034,22 +2045,16 @@
     }
 
     function buildTradeNote(entries) {
-        return entries
-            .filter((entry) => entry.quantity > 0 && Number.isFinite(entry.unitPrice))
-            .map(
-                (entry) =>
-                    `${formatNum(entry.quantity)}x ${entry.name}: ${formatMoney(entry.unitPrice)} each | ${formatMoney(entry.quantity * entry.unitPrice)}`
-            )
-            .join('; ');
-    }
+        const validEntries = entries.filter((entry) => entry.quantity > 0 && Number.isFinite(entry.unitPrice));
+        const itemLines = validEntries.map(
+            (entry) =>
+                `${formatNum(entry.quantity)}x ${entry.name}: ${formatMoney(entry.unitPrice)} each | ${formatMoney(entry.quantity * entry.unitPrice)}`
+        );
+        const itemDetails = itemLines.join('; ');
+        if (itemLines.length < 2) return itemDetails;
 
-    function savePendingTradeNote(traderId, note) {
-        if (!note) return;
-        try {
-            setStoredValue(PENDING_TRADE_NOTE_KEY, { traderId: String(traderId), note, createdAt: Date.now() });
-        } catch (error) {
-            reportStatus(`Could not save the trade description: ${error.message}`);
-        }
+        const grandTotal = validEntries.reduce((total, entry) => total + entry.quantity * entry.unitPrice, 0);
+        return `${itemDetails} ||  ${itemDetails} || ${formatMoney(grandTotal)}`;
     }
 
     function takePendingTradeNote(traderId, now = Date.now()) {
@@ -2099,7 +2104,8 @@
     function createTradeLink(traderId, note = '') {
         const tradeLink = document.createElement('a');
         const tradeUrl = new URL('https://www.torn.com/trade.php');
-        tradeUrl.hash = `step=start&userID=${traderId}`;
+        const description = note ? `&description=${encodeURIComponent(note)}` : '';
+        tradeUrl.hash = `step=start&userID=${encodeURIComponent(String(traderId))}${description}`;
         tradeLink.href = tradeUrl.href;
         tradeLink.target = '_blank';
         tradeLink.rel = 'noopener noreferrer';
@@ -2110,7 +2116,6 @@
         tradeLink.textContent = 'Start Trade';
         if (note) {
             tradeLink.title = `Opens the trade page with this description prefilled: ${note}`;
-            tradeLink.addEventListener('click', () => savePendingTradeNote(traderId, note));
         }
         return tradeLink;
     }
@@ -2467,7 +2472,14 @@
         cardsDeck.appendChild(element);
     }
 
-    function renderMarketplaceEvidence(items, traderMap, cardsDeck) {
+    function renderMarketplaceEvidence(items, traderMap, container, acquisitionMessage = '') {
+        const cardsDeck = document.createElement('details');
+        cardsDeck.style.cssText = 'clear:both; font-size:12px; overflow-wrap:anywhere; margin-top:10px;';
+        const summary = document.createElement('summary');
+        summary.textContent = 'Marketplace details (data age, warnings and stale estimates)';
+        cardsDeck.appendChild(summary);
+        container.appendChild(cardsDeck);
+        if (acquisitionMessage) appendAnalysisMessage(cardsDeck, acquisitionMessage);
         appendAnalysisMessage(
             cardsDeck,
             'Best among loaded eligible offers. Provider coverage is limited; base-price estimates are not guaranteed payouts.'
@@ -2704,12 +2716,13 @@
                 const prompt = document.createElement('p');
                 prompt.style.cssText = 'font-size:12px; line-height:1.4; margin:0 0 8px;';
                 prompt.textContent =
-                    'No fresh item-level marketplace listings are available. Preferred-trader prices may still appear below, but they do not count as eligible full-basket offers.';
+                    'Fresh marketplace offers are unavailable. Try Find Best Buyers again shortly. Preferred-trader prices below are comparisons only.';
                 cardsDeck.appendChild(prompt);
-                renderFullBasketBuyers({ baskets: [], partialBaskets: [] }, items, config.preferredTraderIds, cardsDeck);
-                renderMarketplaceEvidence(items, traderMap, cardsDeck);
                 renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck);
-                statusEl.textContent = [acquisition.message, ...sourceErrors].filter(Boolean).join(' ');
+                renderMarketplaceEvidence(items, traderMap, cardsDeck, acquisition.message);
+                statusEl.textContent = acquisition.cancelled
+                    ? 'Search cancelled; analyzing data already loaded. No fresh offers are available.'
+                    : 'No fresh offers are available. Outdated prices were excluded; see Marketplace details.';
                 return;
             }
 
@@ -2720,7 +2733,7 @@
 
             renderBuyerAlternatives(result, items, config.preferredTraderIds, cardsDeck);
             renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck);
-            renderMarketplaceEvidence(items, traderMap, cardsDeck);
+            renderMarketplaceEvidence(items, traderMap, cardsDeck, acquisition.message);
             if (result.grouped.length === 0) {
                 const emptyMessage = document.createElement('p');
                 emptyMessage.textContent =
@@ -2737,7 +2750,7 @@
                 acquisition.message
             ];
             if (sourceErrors.size > 0) {
-                summary.push(`Marketplace data may be incomplete: ${Array.from(sourceErrors).slice(0, 3).join(' ')}`);
+                summary.push('Marketplace data may be incomplete; see Marketplace details.');
             }
             if (result.unknownActivityCount > 0) {
                 summary.push(`${result.unknownActivityCount} trader record(s) lacked recent activity data and were excluded.`);
@@ -2803,7 +2816,9 @@
     function initTradePagePrefill() {
         const traderId = getTradeStartTarget(location);
         if (!traderId) return;
-        const note = takePendingTradeNote(traderId);
+        const hashParams = new URLSearchParams(String(location.hash || '').replace(/^#\/?/, ''));
+        const searchParams = new URLSearchParams(String(location.search || ''));
+        const note = hashParams.get('description') || searchParams.get('description') || takePendingTradeNote(traderId);
         if (!note) return;
 
         const tryFill = () => {
@@ -2815,10 +2830,16 @@
         if (tryFill()) return;
 
         const observer = new MutationObserver(() => {
-            if (tryFill()) observer.disconnect();
+            if (tryFill()) {
+                observer.disconnect();
+                clearTimeout(timeoutId);
+            }
         });
         observer.observe(document.body, { childList: true, subtree: true });
-        setTimeout(() => observer.disconnect(), TRADE_DESCRIPTION_WAIT_MS);
+        const timeoutId = setTimeout(() => {
+            observer.disconnect();
+            console.warn('[Smart Trader] Trade description field not found; use Copy Note to fill it manually.');
+        }, TRADE_DESCRIPTION_WAIT_MS);
     }
 
     // ==========================================

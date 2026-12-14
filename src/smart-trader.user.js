@@ -50,6 +50,7 @@
     const WEAV3R_REQUEST_LIMIT_PER_WINDOW = 10;
     const PENDING_TRADE_NOTE_KEY = 'pendingTradeNote';
     const PENDING_TRADE_NOTE_TTL_MS = 10 * 60 * 1000;
+    const MAX_TRADE_NOTE_LENGTH = 155;
     const TRADE_DESCRIPTION_WAIT_MS = 30 * 1000;
 
     const selectedItems = new Map();
@@ -2085,15 +2086,21 @@
 
     function buildTradeNote(entries) {
         const validEntries = entries.filter((entry) => entry.quantity > 0 && Number.isFinite(entry.unitPrice));
-        const itemLines = validEntries.map(
-            (entry) =>
-                `${formatNum(entry.quantity)}x ${entry.name}: ${formatMoney(entry.unitPrice)} each | ${formatMoney(entry.quantity * entry.unitPrice)}`
-        );
-        const itemDetails = itemLines.join('; ');
-        if (itemLines.length < 2) return itemDetails;
+        if (validEntries.length === 0) return '';
+        if (validEntries.length === 1) {
+            const [entry] = validEntries;
+            return `${formatNum(entry.quantity)}x ${entry.name}: ${formatMoney(entry.unitPrice)} each | ${formatMoney(entry.quantity * entry.unitPrice)}`;
+        }
 
         const grandTotal = validEntries.reduce((total, entry) => total + entry.quantity * entry.unitPrice, 0);
-        return `${itemDetails} ||  ${itemDetails} || ${formatMoney(grandTotal)}`;
+        const compactDetails = validEntries
+            .map((entry) => `${formatNum(entry.quantity)}x ${entry.name} x ${formatMoney(entry.unitPrice)}`)
+            .join(' | ');
+        const totalSuffix = ` || ${formatMoney(grandTotal)}`;
+        const availableDetailsLength = MAX_TRADE_NOTE_LENGTH - totalSuffix.length;
+        if (compactDetails.length <= availableDetailsLength) return `${compactDetails}${totalSuffix}`;
+
+        return `${compactDetails.slice(0, availableDetailsLength - 3).trimEnd()}...${totalSuffix}`;
     }
 
     function takePendingTradeNote(traderId, now = Date.now()) {

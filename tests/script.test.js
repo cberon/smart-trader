@@ -1427,15 +1427,27 @@ test('trade note matches the Torn trade description format', () => {
             { quantity: 3, name: 'Bad Price', unitPrice: NaN },
             { quantity: 1, name: 'Feathery Hotel Coupon', unitPrice: 12500000 }
         ]),
-        '2x Xanax: $830,000 each | $1,660,000; 1x Feathery Hotel Coupon: $12,500,000 each | $12,500,000 ||  2x Xanax: $830,000 each | $1,660,000; 1x Feathery Hotel Coupon: $12,500,000 each | $12,500,000 || $14,160,000'
+        '2x Xanax x $830,000 | 1x Feathery Hotel Coupon x $12,500,000 || $14,160,000'
     );
     assert.equal(
         api.buildTradeNote([
             { quantity: 5, name: 'Stingray Plushie', unitPrice: 5832 },
             { quantity: 18, name: 'Wolverine Plushie', unitPrice: 5441 }
         ]),
-        '5x Stingray Plushie: $5,832 each | $29,160; 18x Wolverine Plushie: $5,441 each | $97,938 ||  5x Stingray Plushie: $5,832 each | $29,160; 18x Wolverine Plushie: $5,441 each | $97,938 || $127,098'
+        '5x Stingray Plushie x $5,832 | 18x Wolverine Plushie x $5,441 || $127,098'
     );
+});
+
+test('multi-item trade notes fit the 155-character field and preserve the grand total', () => {
+    const { api } = createHarness();
+    const note = api.buildTradeNote([
+        { quantity: 1, name: 'A'.repeat(200), unitPrice: 1 },
+        { quantity: 1, name: 'B'.repeat(200), unitPrice: 1 }
+    ]);
+
+    assert.ok(note.length <= 155);
+    assert.ok(note.endsWith(' || $2'));
+    assert.ok(note.includes('... || $2'));
 });
 
 test('full baskets lead by real payout while per-item and consolidation results stay distinct and deterministic', async () => {

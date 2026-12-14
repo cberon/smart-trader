@@ -72,6 +72,9 @@
     let tornApiDisabledReason = '';
     let tornApiCooldownUntil = 0;
     const tornApiRequestTimes = [];
+    const scriptFilledTradeDescriptions = new WeakMap();
+    let activeTradePrefillObserver = null;
+    let activeTradePrefillTimeoutId = null;
 
     function getStoredValue(key, fallbackValue) {
         try {
@@ -2938,7 +2941,9 @@
     }
 
     function fillTradeDescription(input, note) {
-        if (input.value) return false;
+        if (input.value) {
+            if (scriptFilledTradeDescriptions.get(input) !== input.value) return false;
+        }
         const value = input.maxLength > 0 ? note.slice(0, input.maxLength) : note;
         const prototype = input.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
         const valueSetter = Object.getOwnPropertyDescriptor(prototype, 'value')?.set;
@@ -2947,6 +2952,7 @@
         } else {
             input.value = value;
         }
+        scriptFilledTradeDescriptions.set(input, value);
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.dispatchEvent(new Event('change', { bubbles: true }));
         // Torn enables its submit button from a keyup handler; this only updates local UI state.
@@ -2954,7 +2960,19 @@
         return true;
     }
 
+    function stopActiveTradePrefillWait() {
+        if (activeTradePrefillObserver) {
+            activeTradePrefillObserver.disconnect();
+            activeTradePrefillObserver = null;
+        }
+        if (activeTradePrefillTimeoutId !== null) {
+            clearTimeout(activeTradePrefillTimeoutId);
+            activeTradePrefillTimeoutId = null;
+        }
+    }
+
     function initTradePagePrefill() {
+        stopActiveTradePrefillWait();
         const traderId = getTradeStartTarget(location);
         if (!traderId) return;
         const hashParams = new URLSearchParams(String(location.hash || '').replace(/^#\/?/, ''));
@@ -2973,12 +2991,17 @@
         const observer = new MutationObserver(() => {
             if (tryFill()) {
                 observer.disconnect();
-                clearTimeout(timeoutId);
+                clearTimeout(activeTradePrefillTimeoutId);
+                activeTradePrefillTimeoutId = null;
+                activeTradePrefillObserver = null;
             }
         });
+        activeTradePrefillObserver = observer;
         observer.observe(document.body, { childList: true, subtree: true });
-        const timeoutId = setTimeout(() => {
+        activeTradePrefillTimeoutId = setTimeout(() => {
             observer.disconnect();
+            activeTradePrefillObserver = null;
+            activeTradePrefillTimeoutId = null;
             console.warn('[Smart Trader] Trade description field not found; use Copy Note to fill it manually.');
         }, TRADE_DESCRIPTION_WAIT_MS);
     }
@@ -2989,6 +3012,10 @@
     function init() {
         if (location.pathname === '/trade.php') {
             initTradePagePrefill();
+            if (typeof window.addEventListener === 'function') {
+                window.addEventListener('hashchange', initTradePagePrefill);
+                window.addEventListener('popstate', initTradePagePrefill);
+            }
             return;
         }
 

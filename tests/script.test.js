@@ -2053,6 +2053,37 @@ test('trade description fill keeps user text and respects the field length limit
     assert.equal(limited.value, '16x C');
 });
 
+test('trade description fill replaces a previous script note but preserves later user edits', () => {
+    const { api, context } = createHarness();
+    const input = new context.HTMLTextAreaElement();
+
+    assert.equal(api.fillTradeDescription(input, '2x First Item || $20'), true);
+    assert.equal(api.fillTradeDescription(input, '1x Second Item || $10'), true);
+    assert.equal(input.value, '1x Second Item || $10');
+
+    input.value = 'My manually entered note';
+    assert.equal(api.fillTradeDescription(input, '3x Third Item || $30'), false);
+    assert.equal(input.value, 'My manually entered note');
+});
+
+test('trade prefill updates a script-filled field across successive trades in the same page', () => {
+    const { api, context } = createHarness();
+    const input = new context.HTMLTextAreaElement();
+    context.document.querySelector = () => input;
+
+    context.location = new URL(
+        'https://www.torn.com/trade.php#step=start&userID=123&description=2x%20First%20Item%20x%20%2410%20%7C%7C%20%2420'
+    );
+    api.initTradePagePrefill();
+    assert.equal(input.value, '2x First Item x $10 || $20');
+
+    context.location = new URL(
+        'https://www.torn.com/trade.php#step=start&userID=123&description=1x%20Second%20Item%20x%20%245%20%7C%7C%20%245'
+    );
+    api.initTradePagePrefill();
+    assert.equal(input.value, '1x Second Item x $5 || $5');
+});
+
 test('trade description input lookup uses only the start-trade form selectors', () => {
     const { api } = createHarness();
     const textarea = { id: 'description' };

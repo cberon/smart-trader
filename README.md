@@ -34,7 +34,7 @@ Item results, preferred pricelists, and TornExchange listings expire locally aft
 
 The script retains base prices and optional bulk-pricing fields. Bulk payout semantics have not been confirmed, so calculations and trade notes use **base-price estimates only** and warn when loaded pricelists contain bulk prices. Review prices with the trader before trading.
 
-The **Start Trade** link carries the trade description in its URL fragment so the opened trade page can prefill it. The description may remain in browser history or be visible to anyone you share the link with. Existing text is not replaced. If the description field is not found within 30 seconds, nothing is filled. Use **Copy Note** on a trade card to copy the same description to the clipboard and paste it yourself.
+The **Start Trade** link carries the trade description in its URL fragment so the opened trade page can prefill it. The description may remain in browser history or be visible to anyone you share the link with. Existing text is not replaced. A script-filled note is replaced when opening the next trade in the same page; text you enter manually remains unchanged. If the description field is not found within 30 seconds, nothing is filled. Use **Copy Note** on a trade card to copy the same description to the clipboard and paste it yourself.
 
 ## Install
 

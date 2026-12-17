@@ -49,6 +49,7 @@
     const WEAV3R_CACHE_TTL_MS = 5 * 60 * 1000;
     const WEAV3R_REQUEST_WINDOW_MS = 60 * 1000;
     const WEAV3R_REQUEST_LIMIT_PER_WINDOW = 10;
+    const WEAV3R_REQUEST_STORAGE_KEY = `${STORAGE_PREFIX}weav3r_request_times`;
     const PENDING_TRADE_NOTE_KEY = 'pendingTradeNote';
     const PENDING_TRADE_NOTE_TTL_MS = 10 * 60 * 1000;
     const MAX_TRADE_NOTE_LENGTH = 155;
@@ -56,16 +57,18 @@
     const BUYER_ACTION_DEBOUNCE_MS = 400;
 
     const selectedItems = new Map();
+    const inventoryRowControls = new WeakMap();
     const weav3rResults = new Map();
     const preferredPricelists = new Map();
     const inMemoryApiKeys = new Map();
     const traderTornStatusCache = new Map();
     const marketplaceRequestsInFlight = new Set();
     const activeTornStatusRequests = new Set();
-    const weav3rRequestTimes = [];
     let analysisGeneration = 0;
     let analysisRunning = false;
     let lastBuyerActionAt = 0;
+    let inventoryControlId = 0;
+    let selectingAllItems = false;
     let activeMarketplaceQueue = null;
     let analysisExpiryTimer = null;
     let analysisExpiresAt = Infinity;
@@ -363,30 +366,48 @@
         return true;
     }
 
-    function pruneWeav3rRequestTimes(now = Date.now()) {
-        while (weav3rRequestTimes.length > 0 && now - weav3rRequestTimes[0] >= WEAV3R_REQUEST_WINDOW_MS) {
-            weav3rRequestTimes.shift();
+    async function startWeav3rRequest(startRequest, queue = null) {
+        if (!navigator.locks?.request) {
+            throw new Error('Shared Weav3r rate-limit coordination is unavailable. Requests are disabled in this browser.');
+        }
+
+        try {
+            return await navigator.locks.request(WEAV3R_REQUEST_STORAGE_KEY, () => {
+                if (queue?.cancelled) return { cancelled: true };
+
+                let requestTimes;
+                const now = Date.now();
+                try {
+                    const stored = localStorage.getItem(WEAV3R_REQUEST_STORAGE_KEY);
+                    requestTimes = stored === null ? [] : JSON.parse(stored);
+                    if (!Array.isArray(requestTimes) || !requestTimes.every((time) => Number.isSafeInteger(time) && time >= 0)) {
+                        throw new Error('Invalid request history');
+                    }
+                    requestTimes = requestTimes.filter((time) => now - time < WEAV3R_REQUEST_WINDOW_MS).sort((a, b) => a - b);
+                    if (requestTimes.length >= WEAV3R_REQUEST_LIMIT_PER_WINDOW) {
+                        return { waitMs: Math.max(1, WEAV3R_REQUEST_WINDOW_MS - (now - requestTimes[0])) };
+                    }
+                    requestTimes.push(now);
+                    localStorage.setItem(WEAV3R_REQUEST_STORAGE_KEY, JSON.stringify(requestTimes));
+                } catch {
+                    throw new Error('Shared Weav3r rate-limit storage is unavailable or invalid. Requests are disabled.');
+                }
+
+                return { request: startRequest() };
+            });
+        } catch (error) {
+            if (error instanceof Error && error.message.startsWith('Shared Weav3r rate-limit')) throw error;
+            throw new Error('Shared Weav3r rate-limit coordination failed. Requests are disabled.');
         }
     }
 
-    function reserveWeav3rRequest(now = Date.now()) {
-        pruneWeav3rRequestTimes(now);
-        if (weav3rRequestTimes.length >= WEAV3R_REQUEST_LIMIT_PER_WINDOW) return false;
-
-        weav3rRequestTimes.push(now);
-        return true;
-    }
-
-    async function waitForWeav3rRequestSlot(queue, statusElement) {
+    async function waitForWeav3rRequestSlot(queue, statusElement, startRequest) {
         while (!queue.cancelled) {
-            const now = Date.now();
-            pruneWeav3rRequestTimes(now);
-            if (weav3rRequestTimes.length < WEAV3R_REQUEST_LIMIT_PER_WINDOW) {
-                weav3rRequestTimes.push(now);
-                return true;
-            }
+            const result = await startWeav3rRequest(startRequest, queue);
+            if (result.cancelled) return null;
+            if (result.request) return result;
 
-            const waitMs = Math.max(1, WEAV3R_REQUEST_WINDOW_MS - (now - weav3rRequestTimes[0]));
+            const { waitMs } = result;
             if (statusElement) {
                 statusElement.textContent =
                     `Smart Trader's 10-request Weav3r cap is reached. The next lookup can start in ${Math.ceil(waitMs / 1000)}s. ` +
@@ -409,7 +430,7 @@
             queue.waitingForRateLimit = false;
         }
 
-        return false;
+        return null;
     }
 
     function cancelActiveTornStatusRequests() {
@@ -1180,15 +1201,18 @@
                 opacity: 1 !important;
             }
             .tc-item-row-ctrl {
-                display: inline-flex !important;
+                display: flex !important;
+                clear: both !important;
                 flex-wrap: wrap !important;
                 align-items: center !important;
                 gap: 3px !important;
+                width: fit-content !important;
+                max-width: calc(100% - 12px) !important;
                 background: #1a1a1a !important;
                 padding: 0 4px !important;
                 border-radius: 3px !important;
                 border: 1px solid #333333 !important;
-                margin: 0 0 0 6px !important;
+                margin: 2px 6px !important;
                 min-height: 18px !important;
                 height: auto !important;
                 max-height: none !important;
@@ -1197,6 +1221,13 @@
                 white-space: normal !important;
                 box-sizing: border-box !important;
                 font-family: Arial, Helvetica, sans-serif !important;
+            }
+            .items-wrap.thumbnails .tc-item-row-ctrl {
+                display: none !important;
+            }
+            .tc-item-lookup-status {
+                min-width: 0 !important;
+                overflow-wrap: anywhere !important;
             }
             .tc-st-visually-hidden {
                 position: absolute !important;
@@ -1384,6 +1415,7 @@
                 }
                 .tc-item-row-ctrl {
                     margin-left: 2px !important;
+                    max-width: calc(100% - 8px) !important;
                 }
                 .tc-st-trade-card {
                     padding: 8px !important;
@@ -1764,20 +1796,7 @@
             lastSavedConfig = { ...config };
         }
 
-        panel.querySelector('#tc-st-btn-sel-all').addEventListener('click', () => {
-            document.querySelectorAll('.tc-item-row-ctrl input[type="checkbox"]').forEach((cb) => {
-                const row = cb.closest('li');
-                if (!row) return;
-                const isVisible =
-                    row.offsetParent !== null &&
-                    row.getBoundingClientRect().height > 0 &&
-                    window.getComputedStyle(row).visibility !== 'hidden';
-                if (isVisible && !cb.checked) {
-                    cb.checked = true;
-                    cb.dispatchEvent(new Event('change'));
-                }
-            });
-        });
+        panel.querySelector('#tc-st-btn-sel-all').addEventListener('click', selectAllVisibleItems);
 
         panel.querySelector('#tc-st-btn-clear').addEventListener('click', () => {
             invalidateCurrentAnalysis('Selection cleared. Results from the active analysis will be discarded.');
@@ -1791,6 +1810,27 @@
 
         panel.querySelector('#tc-st-btn-run').addEventListener('click', handleBuyerAnalysisAction);
         panel.querySelector('#tc-st-btn-te-load').addEventListener('click', loadTornExchangeListingsFromButton);
+    }
+
+    function selectAllVisibleItems() {
+        selectingAllItems = true;
+        try {
+            document.querySelectorAll('.tc-item-row-ctrl input[type="checkbox"]').forEach((cb) => {
+                const row = cb.closest('li');
+                if (!row) return;
+                const isVisible =
+                    row.offsetParent !== null &&
+                    row.getBoundingClientRect().height > 0 &&
+                    window.getComputedStyle(row).visibility !== 'hidden';
+                if (isVisible && !cb.checked) {
+                    cb.checked = true;
+                    cb.dispatchEvent(new Event('change'));
+                }
+            });
+        } finally {
+            selectingAllItems = false;
+            injectRowControls();
+        }
     }
 
     function updateCounter() {
@@ -1818,12 +1858,14 @@
 
         itemRows.forEach((row) => {
             if (row.closest('#loadout-wrap, .loadout-wrap, .loadout-wrapper, .loadout, .equipped')) return;
-            if (row.querySelector('.tc-item-row-ctrl')) return;
 
             const rawId = row.getAttribute('data-item');
             const itemId = toPositiveId(rawId);
             if (!itemId) return;
 
+            const rowKey = row.getAttribute('data-rowkey');
+            const armoryId = row.getAttribute('data-armoryid');
+            const selectionKey = rowKey ? `row:${rowKey}` : armoryId ? `row:u${armoryId}` : itemId;
             const itemName = getRowItemName(row, itemId);
             let quantity = 1;
             const qtyEl = row.querySelector('.qty, .quantity, .amount, .count');
@@ -1836,14 +1878,49 @@
             }
             quantity = Number.isSafeInteger(quantity) && quantity > 0 ? quantity : 1;
 
-            const selectedItem = selectedItems.get(itemId);
+            let selectedItem = selectedItems.get(selectionKey);
+            if (selectedItem && selectedItem.id !== itemId) {
+                selectedItems.delete(selectionKey);
+                selectedItem = null;
+                invalidateCurrentAnalysis('Inventory item changed. Select it again before analyzing buyers.');
+                updateCounter();
+            }
+            if (selectedItem && (selectedItem.maxQty !== quantity || selectedItem.sellQty > quantity)) {
+                if (selectedItem.sellQty > quantity) {
+                    invalidateCurrentAnalysis('Inventory quantity changed. Run Find Best Buyers again.');
+                    selectedItem.sellQty = quantity;
+                }
+                selectedItem.maxQty = quantity;
+            }
             const currentQuantity = selectedItem ? Math.min(selectedItem.sellQty, quantity) : quantity;
+            const existing = inventoryRowControls.get(row);
+            if (existing && (existing.selectionKey !== selectionKey || existing.itemId !== itemId)) {
+                existing.control.remove();
+                inventoryRowControls.delete(row);
+            }
+            if (
+                existing &&
+                existing.selectionKey === selectionKey &&
+                existing.itemId === itemId &&
+                row.querySelector('.tc-item-row-ctrl') === existing.control
+            ) {
+                existing.quantity = quantity;
+                existing.checkbox.checked = Boolean(selectedItem);
+                if (existing.quantityInput.max !== String(quantity)) existing.quantityInput.max = String(quantity);
+                if (selectedItem || Number(existing.quantityInput.value) > quantity) {
+                    existing.quantityInput.value = String(currentQuantity);
+                }
+                return;
+            }
+            if (row.querySelector('.tc-item-row-ctrl')) return;
+
             const ctrl = document.createElement('span');
             ctrl.className = 'tc-item-row-ctrl';
 
             const checkbox = document.createElement('input');
             checkbox.type = 'checkbox';
-            checkbox.id = `tc-st-select-${itemId}`;
+            inventoryControlId += 1;
+            checkbox.id = `tc-st-select-${inventoryControlId}`;
             checkbox.checked = Boolean(selectedItem);
             const checkboxLabel = document.createElement('label');
             checkboxLabel.className = 'tc-st-visually-hidden';
@@ -1851,12 +1928,12 @@
             checkboxLabel.textContent = `Select ${itemName}`;
 
             const quantityLabel = document.createElement('label');
-            quantityLabel.htmlFor = `tc-st-qty-${itemId}`;
+            quantityLabel.htmlFor = `tc-st-qty-${inventoryControlId}`;
             quantityLabel.textContent = 'Sell:';
 
             const quantityInput = document.createElement('input');
             quantityInput.type = 'number';
-            quantityInput.id = `tc-st-qty-${itemId}`;
+            quantityInput.id = `tc-st-qty-${inventoryControlId}`;
             quantityInput.min = '1';
             quantityInput.max = String(quantity);
             quantityInput.value = String(currentQuantity);
@@ -1878,53 +1955,58 @@
             lookupStatus.setAttribute('aria-live', 'polite');
 
             ctrl.append(checkboxLabel, checkbox, quantityLabel, quantityInput, maxButton, lookupButton, lookupStatus);
+            const controls = { control: ctrl, checkbox, quantityInput, quantity, selectionKey, itemId };
+            inventoryRowControls.set(row, controls);
             ctrl.addEventListener('click', (e) => e.stopPropagation());
             ctrl.addEventListener('mousedown', (e) => e.stopPropagation());
 
-            const titleTarget = row.querySelector('.name, .title, .item-name');
-            if (titleTarget) {
-                titleTarget.insertAdjacentElement('afterend', ctrl);
+            const contentTarget = row.querySelector(':scope > .cont-wrap');
+            if (contentTarget) {
+                contentTarget.insertAdjacentElement('afterend', ctrl);
             } else {
-                const fallbackTarget = row.querySelector('.name-wrap, .cont-wrap, .details') || row;
-                fallbackTarget.appendChild(ctrl);
+                const detailsTarget = row.querySelector(':scope > .view-item-info');
+                row.insertBefore(ctrl, detailsTarget);
             }
 
             checkbox.addEventListener('change', () => {
                 invalidateCurrentAnalysis();
                 if (checkbox.checked) {
-                    selectedItems.set(itemId, {
+                    selectedItems.set(selectionKey, {
                         id: itemId,
                         name: itemName,
-                        maxQty: quantity,
+                        maxQty: controls.quantity,
                         sellQty: Number.parseInt(quantityInput.value, 10) || 1
                     });
                 } else {
-                    selectedItems.delete(itemId);
+                    selectedItems.delete(selectionKey);
                 }
                 updateCounter();
+                if (!selectingAllItems) injectRowControls();
             });
 
             quantityInput.addEventListener('input', () => {
-                const value = Math.max(1, Math.min(quantity, Number.parseInt(quantityInput.value, 10) || 1));
+                const value = Math.max(1, Math.min(controls.quantity, Number.parseInt(quantityInput.value, 10) || 1));
                 quantityInput.value = String(value);
-                if (selectedItems.has(itemId)) {
+                if (selectedItems.has(selectionKey)) {
                     invalidateCurrentAnalysis();
-                    selectedItems.get(itemId).sellQty = value;
+                    selectedItems.get(selectionKey).sellQty = value;
+                    injectRowControls();
                 }
             });
 
             maxButton.addEventListener('click', (event) => {
                 event.stopPropagation();
                 invalidateCurrentAnalysis();
-                quantityInput.value = String(quantity);
+                quantityInput.value = String(controls.quantity);
                 checkbox.checked = true;
-                selectedItems.set(itemId, {
+                selectedItems.set(selectionKey, {
                     id: itemId,
                     name: itemName,
-                    maxQty: quantity,
-                    sellQty: quantity
+                    maxQty: controls.quantity,
+                    sellQty: controls.quantity
                 });
                 updateCounter();
+                injectRowControls();
             });
 
             lookupButton.addEventListener('click', async (event) => {
@@ -1943,20 +2025,20 @@
 
         const requestId = `weav3r:${itemId}`;
         if (marketplaceRequestsInFlight.has(requestId)) return;
-        if (!reserveWeav3rRequest()) {
-            statusElement.textContent = 'Smart Trader request cap reached. Wait before retrying.';
-            reportStatus(statusElement.textContent);
-            return;
-        }
-
-        invalidateCurrentAnalysis();
         button.disabled = true;
         marketplaceRequestsInFlight.add(requestId);
-        statusElement.textContent = 'Loading Weav3r offers...';
-        reportStatus(`Loading Weav3r offers for ${itemName}. This click sends one item lookup request.`);
+        invalidateCurrentAnalysis();
 
         try {
-            const result = await fetchWeav3rTraders(itemId);
+            const reservation = await startWeav3rRequest(() => fetchWeav3rTraders(itemId));
+            if (!reservation.request) {
+                statusElement.textContent = 'Smart Trader request cap reached. Wait before retrying.';
+                reportStatus(statusElement.textContent);
+                return;
+            }
+            statusElement.textContent = 'Loading Weav3r offers...';
+            reportStatus(`Loading Weav3r offers for ${itemName}. This click sends one item lookup request.`);
+            const result = await reservation.request;
             const { traders } = result;
             weav3rResults.set(itemId, { ...result, status: 'success', timestamp: Date.now() });
             statusElement.textContent =
@@ -2076,9 +2158,6 @@
             for (let index = 0; index < tasks.length; index += 1) {
                 const task = tasks[index];
                 if (queue.cancelled) break;
-                const hasRequestSlot = await waitForWeav3rRequestSlot(queue, statusElement);
-                if (!hasRequestSlot) break;
-
                 const requestId = task.type === 'item' ? `weav3r:${task.item.id}` : `weav3r-pricelist:${task.traderId}`;
                 marketplaceRequestsInFlight.add(requestId);
                 if (statusElement) {
@@ -2089,8 +2168,14 @@
                 }
 
                 try {
+                    const reservation = await waitForWeav3rRequestSlot(queue, statusElement, () =>
+                        task.type === 'item'
+                            ? fetchWeav3rTraders(task.item.id, { nocache: Boolean(task.retry) })
+                            : fetchWeav3rPricelist(task.traderId)
+                    );
+                    if (!reservation) break;
                     if (task.type === 'item') {
-                        const result = await fetchWeav3rTraders(task.item.id, { nocache: Boolean(task.retry) });
+                        const result = await reservation.request;
                         const storedResult = { ...result, status: 'success', timestamp: Date.now() };
                         weav3rResults.set(task.item.id, storedResult);
                         if (isFreshMarketplaceResult(storedResult)) {
@@ -2101,12 +2186,13 @@
                             staleItemCount += 1;
                         }
                     } else {
-                        const prices = await fetchWeav3rPricelist(task.traderId);
+                        const prices = await reservation.request;
                         preferredPricelists.set(task.traderId, { status: 'success', prices, timestamp: Date.now() });
                         loadedPricelistCount += 1;
                     }
                 } catch (error) {
                     const message = error instanceof Error ? error.message : 'Unknown error';
+                    if (message.startsWith('Shared Weav3r rate-limit')) throw error;
                     failedWeav3rCount += 1;
                     if (task.type === 'item') {
                         const previous = getLastSuccessfulResult(weav3rResults.get(task.item.id));
@@ -2124,7 +2210,7 @@
                 }
             }
 
-            if (!queue.cancelled && config.teEnabled) {
+            if (!queue.cancelled && !rateLimited && config.teEnabled) {
                 if (!config.teApiKey) {
                     tornExchangeMessage = 'TornExchange was skipped because no API key is configured.';
                 } else if (isFreshMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS)) {
@@ -2148,7 +2234,7 @@
                 summary.push(`reused ${cachedItemCount + cachedPricelistCount} fresh Weav3r result(s)`);
             }
             if (failedWeav3rCount > 0) summary.push(`${failedWeav3rCount} Weav3r lookup(s) failed`);
-            if (rateLimited) summary.push('Weav3r returned HTTP 429; remaining Weav3r lookups were stopped');
+            if (rateLimited) summary.push('Weav3r returned HTTP 429; remaining marketplace lookups were stopped');
             if (tornExchangeMessage) summary.push(tornExchangeMessage);
             if (queue.cancelled) summary.push('Search cancelled; analyzing data already loaded');
             if (summary.length === 0) summary.push('All requested marketplace data is already fresh in cache');
@@ -2391,19 +2477,20 @@
         }
         const requestId = `weav3r-pricelist:${traderId}`;
         if (marketplaceRequestsInFlight.has(requestId)) return;
-        if (!reserveWeav3rRequest()) {
-            reportStatus('Smart Trader request cap reached. Wait before retrying the pricelist lookup.');
-            return;
-        }
         marketplaceRequestsInFlight.add(requestId);
-        invalidateCurrentAnalysis('', true);
         if (button) {
             button.disabled = true;
             button.textContent = 'Loading...';
         }
-        reportStatus(`Loading Weav3r pricelist for trader ${traderId}...`);
         try {
-            const prices = await fetchWeav3rPricelist(traderId);
+            const reservation = await startWeav3rRequest(() => fetchWeav3rPricelist(traderId));
+            if (!reservation.request) {
+                reportStatus('Smart Trader request cap reached. Wait before retrying the pricelist lookup.');
+                return;
+            }
+            invalidateCurrentAnalysis('', true);
+            reportStatus(`Loading Weav3r pricelist for trader ${traderId}...`);
+            const prices = await reservation.request;
             preferredPricelists.set(traderId, { status: 'success', prices, timestamp: Date.now() });
             reportStatus(`Loaded ${prices.size} Weav3r pricelist entries for trader ${traderId}.`);
         } catch (error) {
@@ -2411,7 +2498,7 @@
             const previous = getLastSuccessfulResult(preferredPricelists.get(traderId));
             preferredPricelists.set(traderId, { status: 'error', error: message, previous });
             console.warn(`[Smart Trader] Weav3r pricelist lookup failed: ${message}`);
-            reportStatus(`Weav3r pricelist lookup failed for trader ${traderId}.`);
+            reportStatus(`Weav3r pricelist lookup failed for trader ${traderId}: ${message}`);
         } finally {
             marketplaceRequestsInFlight.delete(requestId);
             if (button) button.disabled = false;
@@ -2745,10 +2832,8 @@
             });
         }
         appendAnalysisMessage(cardsDeck, `Per-item alternatives: ${formatMoney(result.perItemTotal)} base estimate`, true);
-        const partialBasketTraderIds = new Set(result.partialBaskets.map((basket) => getTraderId(basket.trader)));
-        const uniquePerItemTrades = result.perItemGrouped.filter((trade) => !partialBasketTraderIds.has(getTraderId(trade.trader)));
         renderLimitedTradeCards(
-            uniquePerItemTrades,
+            result.perItemGrouped,
             result.perItemUnassigned,
             cardsDeck,
             preferredTraderIds,
@@ -2919,13 +3004,24 @@
 
     async function runBuyerAnalysis() {
         const runButton = document.getElementById('tc-st-btn-run');
-        const items = Array.from(selectedItems.values(), (item) => ({ ...item }));
+        const itemsById = new Map();
+        selectedItems.forEach((item) => {
+            const existing = itemsById.get(item.id);
+            if (existing) {
+                existing.sellQty += item.sellQty;
+            } else {
+                itemsById.set(item.id, { ...item });
+            }
+        });
+        const items = [...itemsById.values()];
         const resultsBox = document.getElementById('tc-st-results-container');
         const statusEl = document.getElementById('tc-st-results-status');
         const cardsDeck = document.getElementById('tc-st-cards-deck');
 
         if (analysisRunning || !runButton || !resultsBox || !statusEl || !cardsDeck) return;
         if (items.length === 0) {
+            resultsBox.style.display = 'block';
+            cardsDeck.replaceChildren();
             reportStatus('Select at least one inventory item before analyzing buyers.');
             return;
         }
@@ -3165,7 +3261,13 @@
             });
         });
 
-        observer.observe(document.body, { childList: true, subtree: true });
+        observer.observe(document.body, {
+            childList: true,
+            characterData: true,
+            attributes: true,
+            attributeFilter: ['data-item', 'data-rowkey', 'data-armoryid'],
+            subtree: true
+        });
     }
 
     if (document.readyState === 'loading') {

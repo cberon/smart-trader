@@ -31,6 +31,9 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         normalizeTrader,
         isFreshMarketplaceResult,
         getRowItemName,
+        injectRowControls,
+        selectAllVisibleItems,
+        init,
         renderPreferredTraders,
         renderBuyerAlternatives,
         runBuyerAnalysis,
@@ -49,8 +52,7 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         fillPreferredTraderCard,
         selectedItems,
         weav3rResults,
-        preferredPricelists,
-        weav3rRequestTimes
+        preferredPricelists
     };
 `;
 
@@ -152,8 +154,9 @@ class FakeTextControl {
     }
 }
 
-function createHarness(storageEntries = {}, elements = {}) {
-    const storage = new Map(Object.entries(storageEntries));
+function createHarness(storageEntries = {}, elements = {}, shared = {}) {
+    const storage = shared.storage ?? new Map(Object.entries(storageEntries));
+    const locks = shared.locks ?? createLocks();
     const clipboardWrites = [];
     const document = {
         readyState: 'loading',
@@ -222,7 +225,7 @@ function createHarness(storageEntries = {}, elements = {}) {
         KeyboardEvent: FakeEvent,
         HTMLInputElement: FakeTextControl,
         HTMLTextAreaElement: FakeTextControl,
-        navigator: { clipboard: { writeText: async (text) => clipboardWrites.push(text) } },
+        navigator: { clipboard: { writeText: async (text) => clipboardWrites.push(text) }, locks },
         clipboardWrites,
         timers,
         setTimeout(callback, delay) {
@@ -239,6 +242,20 @@ function createHarness(storageEntries = {}, elements = {}) {
     vm.runInNewContext(instrumentedSource, context, { filename: sourcePath });
 
     return { api: context.__smartTraderTestApi, context };
+}
+
+function createLocks() {
+    let tail = Promise.resolve();
+    return {
+        request(name, callback) {
+            const result = tail.then(callback);
+            tail = result.then(
+                () => undefined,
+                () => undefined
+            );
+            return result;
+        }
+    };
 }
 
 function configureUserscriptStorage(context, entries = {}) {
@@ -281,6 +298,273 @@ test('row item name prefers the specific name element over the outer wrapper', (
     assert.equal(api.getRowItemName(createRow({}), 42), 'Item #42');
 });
 
+test('inventory controls follow the native item content without separating its title and stats', () => {
+    const { api, context } = createHarness();
+    const content = {
+        insertAdjacentElement(position, element) {
+            assert.equal(position, 'afterend');
+            this.control = element;
+        }
+    };
+    const row = {
+        closest: () => null,
+        getAttribute: (name) => (name === 'data-item' ? '42' : null),
+        querySelector(selector) {
+            if (selector === '.tc-item-row-ctrl') return content.control;
+            if (selector === '.name') return { textContent: 'Test item' };
+            if (selector === '.qty, .quantity, .amount, .count') return { textContent: '5' };
+            if (selector === ':scope > .cont-wrap') return content;
+            return null;
+        }
+    };
+    context.document.querySelectorAll = () => [row];
+
+    api.injectRowControls();
+    api.injectRowControls();
+
+    const control = content.control;
+    assert.equal(control.className, 'tc-item-row-ctrl');
+    const checkbox = control.children[1];
+    const quantity = control.children[3];
+    const maxButton = control.children[4];
+    assert.equal(quantity.value, '5');
+    checkbox.checked = true;
+    checkbox.listeners.change();
+    assert.equal(api.selectedItems.get(42).sellQty, 5);
+    quantity.value = '2';
+    quantity.listeners.input();
+    assert.equal(api.selectedItems.get(42).sellQty, 2);
+    maxButton.listeners.click({ stopPropagation() {} });
+    assert.equal(api.selectedItems.get(42).sellQty, 5);
+});
+
+test('inventory controls precede expanded item details when native content is absent', () => {
+    const { api, context } = createHarness();
+    const details = {};
+    const row = {
+        textContent: 'Test item',
+        closest: () => null,
+        getAttribute: (name) => (name === 'data-item' ? '43' : null),
+        querySelector(selector) {
+            if (selector === '.name') return { textContent: 'Test item' };
+            if (selector === ':scope > .view-item-info') return details;
+            return null;
+        },
+        insertBefore(element, target) {
+            this.control = element;
+            assert.equal(target, details);
+        }
+    };
+    context.document.querySelectorAll = () => [row];
+
+    api.injectRowControls();
+
+    assert.equal(row.control.className, 'tc-item-row-ctrl');
+});
+
+function makeInventoryRow(itemId, rowKey, quantity) {
+    const row = {
+        itemId,
+        rowKey,
+        quantity,
+        control: null,
+        closest: () => null,
+        getAttribute(name) {
+            if (name === 'data-item') return String(this.itemId);
+            if (name === 'data-rowkey') return this.rowKey;
+            if (name === 'data-armoryid') return this.armoryId ?? null;
+            return null;
+        },
+        querySelector(selector) {
+            if (selector === '.tc-item-row-ctrl') return this.control;
+            if (selector === '.name') return { textContent: 'Test item' };
+            if (selector === '.qty, .quantity, .amount, .count') return { textContent: String(this.quantity) };
+            if (selector === ':scope > .cont-wrap') {
+                return {
+                    insertAdjacentElement: (position, control) => {
+                        this.control = control;
+                        control.remove = () => (this.control = null);
+                    }
+                };
+            }
+            return null;
+        }
+    };
+    return row;
+}
+
+test('duplicate item instances remain independent and aggregate into one lookup and trade note', async () => {
+    const deck = makeElement();
+    const { api, context } = createHarness(
+        { tc_smart_trader_tc_active_only: 'false' },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': makeElement(),
+            'tc-st-cards-deck': deck
+        }
+    );
+    const first = makeInventoryRow(42, 'u1', 1);
+    const second = makeInventoryRow(42, 'u2', 1);
+    context.document.querySelectorAll = () => [first, second];
+    api.injectRowControls();
+    for (const row of [first, second]) {
+        row.control.children[1].checked = true;
+        row.control.children[1].listeners.change();
+    }
+    assert.notEqual(first.control.children[1].id, second.control.children[1].id);
+    assert.equal(api.selectedItems.size, 2);
+    first.control.children[1].checked = false;
+    first.control.children[1].listeners.change();
+    assert.equal(api.selectedItems.size, 1);
+    assert.equal(second.control.children[1].checked, true);
+    first.control.children[1].checked = true;
+    first.control.children[1].listeners.change();
+
+    let requests = 0;
+    context.GM_xmlhttpRequest = (options) => {
+        requests += 1;
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify({ traders: [{ id: 123, name: 'Trader', price: 100, rating: { upvotes: 20, downvotes: 0 } }] })
+        });
+    };
+    await api.runBuyerAnalysis();
+    assert.equal(requests, 1);
+    const card = deck.children.find((child) => child.className === 'tc-st-trade-card');
+    const tradeLink = card.children[0].children[1].children.find((child) => child.href);
+    assert.match(decodeURIComponent(tradeLink.href), /2x Test item/);
+});
+
+test('selected quantities follow in-place and replacement inventory updates', () => {
+    const { api, context } = createHarness();
+    let row = makeInventoryRow(42, 'u1', 5);
+    context.document.querySelectorAll = () => [row];
+    api.injectRowControls();
+    row.control.children[1].checked = true;
+    row.control.children[1].listeners.change();
+    row.quantity = 3;
+    api.injectRowControls();
+    assert.equal(row.control.children[3].max, '3');
+    assert.equal(api.selectedItems.get('row:u1').sellQty, 3);
+    row = makeInventoryRow(42, 'u1', 2);
+    api.injectRowControls();
+    assert.equal(row.control.children[1].checked, true);
+    assert.equal(row.control.children[3].value, '2');
+    assert.equal(api.selectedItems.get('row:u1').sellQty, 2);
+});
+
+test('armory identifiers and native row keys synchronize the same item instance', () => {
+    const { api, context } = createHarness();
+    const first = makeInventoryRow(42, 'u123', 1);
+    const second = makeInventoryRow(42, null, 1);
+    second.armoryId = '123';
+    context.document.querySelectorAll = () => [first, second];
+    api.injectRowControls();
+    first.control.children[1].checked = true;
+    first.control.children[1].listeners.change();
+    assert.equal(second.control.children[1].checked, true);
+    assert.equal(api.selectedItems.size, 1);
+});
+
+test('Select All reconciles once while preserving duplicate and hidden row behavior', () => {
+    const { api, context } = createHarness();
+    const rows = [
+        makeInventoryRow(42, 'u1', 2),
+        makeInventoryRow(42, 'u1', 2),
+        makeInventoryRow(43, 'u2', 1),
+        makeInventoryRow(44, 'u3', 1)
+    ];
+    rows.forEach((row, index) => {
+        row.offsetParent = {};
+        row.getBoundingClientRect = () => ({ height: 20 });
+        row.visible = index < 3;
+    });
+    let inventoryScans = 0;
+    context.window.getComputedStyle = (row) => ({ visibility: row.visible ? 'visible' : 'hidden' });
+    context.document.querySelectorAll = (selector) => {
+        if (selector === '.tc-item-row-ctrl input[type="checkbox"]') return rows.map((row) => row.control.children[1]);
+        inventoryScans += 1;
+        return rows;
+    };
+    api.injectRowControls();
+    rows.forEach((row) => {
+        const checkbox = row.control.children[1];
+        checkbox.closest = () => row;
+        checkbox.dispatchEvent = () => checkbox.listeners.change();
+    });
+    inventoryScans = 0;
+    api.selectAllVisibleItems();
+    assert.equal(inventoryScans, 1);
+    assert.equal(api.selectedItems.size, 2);
+    assert.equal(api.selectedItems.get('row:u1').sellQty, 2);
+    assert.equal(rows[1].control.children[1].checked, true);
+    assert.equal(rows[2].control.children[1].checked, true);
+    assert.equal(rows[3].control.children[1].checked, false);
+});
+
+test('inventory observer reconciles a selected quantity when a text node changes', () => {
+    const { api, context } = createHarness();
+    const row = makeInventoryRow(42, 'u1', 5);
+    let observer;
+    context.location = { pathname: '/item.php' };
+    context.GM_addStyle = () => {};
+    context.document.body = {};
+    context.document.querySelector = () => null;
+    context.document.querySelectorAll = () => [row];
+    context.requestAnimationFrame = (callback) => callback();
+    context.MutationObserver = class {
+        constructor(callback) {
+            this.callback = callback;
+            observer = this;
+        }
+        observe(target, options) {
+            this.options = options;
+        }
+    };
+    api.init();
+    row.control.children[1].checked = true;
+    row.control.children[1].listeners.change();
+    row.quantity = 2;
+    if (observer.options.characterData) observer.callback([{ type: 'characterData' }]);
+    assert.equal(api.selectedItems.get('row:u1').sellQty, 2);
+    assert.equal(row.control.children[3].value, '2');
+    row.itemId = 43;
+    row.rowKey = 'u2';
+    if (observer.options.attributes && observer.options.attributeFilter.includes('data-item')) {
+        observer.callback([{ type: 'attributes', attributeName: 'data-item' }]);
+    }
+    assert.equal(row.control.children[1].checked, false);
+    row.control.children[1].checked = true;
+    row.control.children[1].listeners.change();
+    assert.equal(api.selectedItems.get('row:u2').id, 43);
+    row.itemId = 44;
+    observer.callback([{ type: 'attributes', attributeName: 'data-item' }]);
+    assert.equal(row.control.children[1].checked, false);
+    assert.equal(api.selectedItems.has('row:u2'), false);
+});
+
+test('empty selection reveals feedback and removes stale result cards', async () => {
+    const results = makeElement();
+    results.style.display = 'none';
+    const status = makeElement();
+    const deck = makeElement();
+    deck.children.push(makeElement());
+    const { api } = createHarness(
+        {},
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': results,
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': deck
+        }
+    );
+    await api.runBuyerAnalysis();
+    assert.equal(results.style.display, 'block');
+    assert.match(status.textContent, /Select at least one/);
+    assert.equal(deck.children.length, 0);
+});
+
 test('rapid buyer-action clicks do not cancel the search just started', () => {
     const status = makeElement();
     const { api, context } = createHarness(
@@ -301,7 +585,7 @@ test('rapid buyer-action clicks do not cancel the search just started', () => {
     assert.doesNotMatch(status.textContent, /stopping|cancelled/i);
 });
 
-test('per-item results omit traders already shown in partial-basket results', () => {
+test('per-item results include actionable cards for traders shown in partial-basket results', () => {
     const { api } = createHarness();
     const cardsDeck = makeElement();
     const items = [
@@ -351,10 +635,13 @@ test('per-item results omit traders already shown in partial-basket results', ()
     );
 
     const tradeCards = cardsDeck.children.filter((child) => child.className === 'tc-st-trade-card');
-    assert.equal(tradeCards.length, 1);
-    const tradeNumber = tradeCards[0].children[0].children[0].children[0];
-    const profileLink = tradeNumber.children.find((child) => child.href);
-    assert.match(profileLink.href, /XID=456/);
+    assert.equal(tradeCards.length, 2);
+    const profileIds = tradeCards.map((card) => {
+        const tradeNumber = card.children[0].children[0].children[0];
+        return tradeNumber.children.find((child) => child.href).href;
+    });
+    assert.match(profileIds[0], /XID=123/);
+    assert.match(profileIds[1], /XID=456/);
 });
 
 test('per-item and consolidation sections show the configured number of cards with expandable remainder', () => {
@@ -691,6 +978,7 @@ test('Weav3r lookup prevents duplicate clicks while pending and permits retry af
     assert.equal(api.weav3rResults.get(42).status, 'error');
 
     const retry = api.loadWeav3rForItem(42, 'Test item', button, status);
+    await new Promise((resolve) => setImmediate(resolve));
     pendingRequest.onload({
         status: 200,
         responseText: JSON.stringify({ traders: [{ id: 123, name: 'Trader', price: 100 }] })
@@ -1023,7 +1311,7 @@ test('a long-idle search retries an already-expired provider response once and r
     assert.equal(requests[0].url, requests[1].url);
     assert.equal(requests[0].nocache, false);
     assert.equal(requests[1].nocache, true);
-    assert.equal(api.weav3rRequestTimes.length, 2);
+    assert.equal(JSON.parse(context.localStorage.getItem('tc_smart_trader_weav3r_request_times')).length, 2);
     assert.equal(api.getItemTraders(42, {}).traders.length, 1);
     assert.ok(deck.children.some((child) => child.className === 'tc-st-trade-card'));
     assert.match(status.textContent, /Analysis complete/);
@@ -1095,7 +1383,7 @@ test('the stale-offer retry respects the rolling request cap and Stop Search', a
     );
     const now = 1700000000000;
     context.Date = { now: () => now };
-    api.weav3rRequestTimes.push(...Array(9).fill(now));
+    context.localStorage.setItem('tc_smart_trader_weav3r_request_times', JSON.stringify(Array(9).fill(now)));
     api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
     let requests = 0;
     context.GM_xmlhttpRequest = (options) => {
@@ -1222,7 +1510,7 @@ test('Stop Search cancels while waiting for the Weav3r rate window without makin
     context.GM_xmlhttpRequest = () => {
         requestCount += 1;
     };
-    api.weav3rRequestTimes.push(...Array(10).fill(Date.now()));
+    context.localStorage.setItem('tc_smart_trader_weav3r_request_times', JSON.stringify(Array(10).fill(Date.now())));
     api.selectedItems.set(42, { id: 42, name: 'Item A', sellQty: 1 });
 
     const analysis = api.runBuyerAnalysis();
@@ -1242,12 +1530,155 @@ test('manual Weav3r lookups stop at the rolling per-minute request cap', async (
     context.GM_xmlhttpRequest = () => {
         requestCount += 1;
     };
-    api.weav3rRequestTimes.push(...Array(10).fill(Date.now()));
+    context.localStorage.setItem('tc_smart_trader_weav3r_request_times', JSON.stringify(Array(10).fill(Date.now())));
 
     await api.loadWeav3rForItem(42, 'Test item', makeElement(), lookupStatus);
 
     assert.equal(requestCount, 0);
     assert.match(lookupStatus.textContent, /request cap reached/);
+});
+
+test('HTTP 429 stops the queue before the enabled TornExchange request', async () => {
+    const status = makeElement();
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_te_enabled: 'true',
+            tc_smart_trader_tc_te_api_key: JSON.stringify('te-secret')
+        },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': makeElement()
+        }
+    );
+    api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
+    api.selectedItems.set(43, { id: 43, name: 'B', sellQty: 1 });
+    const requests = [];
+    context.GM_xmlhttpRequest = (options) => {
+        requests.push(options.url);
+        options.onload({ status: 429, responseText: '{}' });
+    };
+    await api.runBuyerAnalysis();
+    assert.equal(requests.length, 1);
+    assert.match(requests[0], /weav3r\.dev/);
+});
+
+test('manual Weav3r requests share a rolling cap across simultaneous tabs and reloads', async () => {
+    const shared = { storage: new Map(), locks: createLocks() };
+    const first = createHarness({}, {}, shared);
+    const second = createHarness({}, {}, shared);
+    let now = 1700000000000;
+    let requests = 0;
+    for (const { context } of [first, second]) {
+        context.Date = { now: () => now };
+        context.GM_xmlhttpRequest = (options) => {
+            requests += 1;
+            options.onload({ status: 200, responseText: JSON.stringify({ traders: [] }) });
+        };
+    }
+    await Promise.all(
+        Array.from({ length: 12 }, (_, index) => {
+            const { api } = index % 2 === 0 ? first : second;
+            return api.loadWeav3rForItem(index + 1, 'Item', makeElement(), makeElement());
+        })
+    );
+    assert.equal(requests, 10);
+    const reloaded = createHarness({}, {}, shared);
+    reloaded.context.Date = { now: () => now };
+    reloaded.context.GM_xmlhttpRequest = first.context.GM_xmlhttpRequest;
+    await reloaded.api.loadWeav3rForItem(42, 'Item', makeElement(), makeElement());
+    assert.equal(requests, 10);
+    now += 60000;
+    await reloaded.api.loadWeav3rForItem(42, 'Item', makeElement(), makeElement());
+    assert.equal(requests, 11);
+});
+
+test('preferred pricelist requests share the same cap as item requests', async () => {
+    const shared = { storage: new Map(), locks: createLocks() };
+    const first = createHarness({}, {}, shared);
+    const second = createHarness({}, {}, shared);
+    shared.storage.set('tc_smart_trader_weav3r_request_times', JSON.stringify(Array(9).fill(Date.now())));
+    let requests = 0;
+    first.context.GM_xmlhttpRequest = (options) => {
+        requests += 1;
+        options.onload({ status: 200, responseText: '[]' });
+    };
+    second.context.GM_xmlhttpRequest = () => {
+        requests += 1;
+    };
+    await first.api.loadPreferredPricelist(123, makeElement());
+    const status = makeElement();
+    await second.api.loadWeav3rForItem(42, 'Item', makeElement(), status);
+    assert.equal(requests, 1);
+    assert.match(status.textContent, /request cap reached/);
+});
+
+test('Weav3r requests fail visibly when shared coordination or storage is unavailable', async () => {
+    for (const [breakCoordination, expectedMessage] of [
+        [
+            (context) => {
+                delete context.navigator.locks;
+            },
+            /rate-limit coordination/i
+        ],
+        [
+            (context) => {
+                context.localStorage.setItem = () => {
+                    throw new Error('denied');
+                };
+            },
+            /rate-limit storage/i
+        ]
+    ]) {
+        const { api, context } = createHarness();
+        const status = makeElement();
+        let requests = 0;
+        context.GM_xmlhttpRequest = () => {
+            requests += 1;
+        };
+        breakCoordination(context);
+        await api.loadWeav3rForItem(42, 'Item', makeElement(), status);
+        assert.equal(requests, 0);
+        assert.match(status.textContent, expectedMessage);
+    }
+});
+
+test('cancelling while awaiting the shared lock starts no request', async () => {
+    let release;
+    const gate = new Promise((resolve) => {
+        release = resolve;
+    });
+    const shared = {
+        locks: {
+            request: async (name, callback) => {
+                await gate;
+                return callback();
+            }
+        }
+    };
+    const status = makeElement();
+    const { api, context } = createHarness(
+        {},
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': makeElement()
+        },
+        shared
+    );
+    api.selectedItems.set(42, { id: 42, name: 'Item', sellQty: 1 });
+    let requests = 0;
+    context.GM_xmlhttpRequest = () => {
+        requests += 1;
+    };
+    const analysis = api.runBuyerAnalysis();
+    await new Promise((resolve) => setImmediate(resolve));
+    api.handleBuyerAnalysisAction();
+    release();
+    await analysis;
+    assert.equal(requests, 0);
 });
 
 test('buyer analysis names the missing items from the eligible trader with the widest coverage', async () => {

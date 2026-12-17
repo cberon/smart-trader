@@ -12,7 +12,7 @@ Torn City Smart Trader adds item selection and buyer-analysis controls to the To
 - Select inventory items and set quantities, including a MAX quantity control.
 - Load missing or expired Weav3r offers for selected items and configured preferred traders with one **Find Best Buyers** action.
 - Optionally load TornExchange listings in the same action when enabled with an API key, or refresh them separately in Settings.
-- Reuse fresh marketplace results for five minutes and queue Weav3r requests sequentially, with a Smart Trader cap of 10 requests per rolling minute and a Stop Search control.
+- Reuse fresh marketplace results for five minutes and queue Weav3r requests sequentially, with a shared Smart Trader cap of 10 requests per rolling minute and a Stop Search control.
 - Filter candidate traders by offer price, rating, upvotes, and recent activity.
 - Apply a configurable grouping bonus to favor consolidating items with the same trader.
 - Rank fully covered single-buyer baskets first, with quantity-weighted per-item alternatives.
@@ -89,7 +89,9 @@ Non-secret settings are persisted in userscript-manager storage when available, 
 > [!WARNING]
 > Find Best Buyers can initiate sequential requests to Weav3r for selected items and configured preferred traders, plus one TornExchange bulk request when enabled with a key. This flow avoids fetching Torn HTML, but does not establish Torn approval or guarantee that third-party marketplace data exchange is permitted. Check current Torn rules and obtain any required manual review before distributing, publishing, or using the script.
 
-The marketplace queue starts only after the user clicks Find Best Buyers. It requests only selected item IDs and the up to three preferred trader IDs configured by the user, reuses fresh cached results, applies Smart Trader's rolling Weav3r request cap, and stops after the active request when cancelled. It does not fetch Torn profile HTML, automate gameplay, or make background marketplace requests. Review the [Weav3r terms](https://weav3r.dev/terms-of-service) and [TornExchange terms](https://tornexchange.com/tos) before using these integrations.
+The marketplace queue starts only after the user clicks Find Best Buyers. It requests only selected item IDs and the up to three preferred trader IDs configured by the user, reuses fresh cached results, and stops all remaining marketplace requests after HTTP 429 or cancellation. Distinct inventory instances are selected separately and combined by item type for lookups and trade estimates.
+
+The 10-per-minute Weav3r cap is shared by tabs using the same browser profile and Torn site storage, including manual refreshes. It uses Web Locks and local site storage; if either is unavailable, Weav3r requests are disabled with an error. Separate browser profiles or isolated storage do not share the cap, and clearing site data resets its history. It does not fetch Torn profile HTML, automate gameplay, or make background marketplace requests. Review the [Weav3r terms](https://weav3r.dev/terms-of-service) and [TornExchange terms](https://tornexchange.com/tos) before using these integrations.
 
 Live status uses the Torn API and unknown status fails closed. Review the [repository agent instructions](AGENTS.md) and applicable skill files before changing or releasing the script.
 

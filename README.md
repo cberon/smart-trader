@@ -74,14 +74,14 @@ The current implementation uses these services:
 | Weav3r       | One preferred trader ID per request | Retrieve that trader's full buy pricelist      | Find Best Buyers for configured traders or pricelist refresh |
 | TornExchange | User-provided API key when enabled  | Retrieve its bulk listing data                 | Find Best Buyers when enabled, or manual refresh |
 
-Settings, including configured keys, are persisted in userscript-manager storage when available, with localStorage on Torn as a fallback. API keys are sent only to the service that uses each key; Torn's API contract and the current marketplace integrations use request URLs, so avoid sharing URLs or browser diagnostics that might contain credentials. Do not reuse sensitive credentials or share them with other users. Review each provider's current terms before use.
+Non-secret settings are persisted in userscript-manager storage when available, with localStorage on Torn as a fallback. API keys use userscript-manager storage only, or remain in memory until reload when manager storage is unavailable; they are never written to page-origin localStorage. API keys are sent only to the service that uses each key; Torn's API contract and the current marketplace integrations use request URLs, so avoid sharing URLs or browser diagnostics that might contain credentials. Do not reuse sensitive credentials or share them with other users. Review each provider's current terms before use.
 
 | Disclosure field      | Current behavior                                                                                                                     |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| Data Storage          | Settings and keys are stored locally until cleared; marketplace listings are held in page memory                                     |
+| Data Storage          | Non-secret settings are stored locally until cleared; API keys use userscript-manager storage or memory until reload; marketplace listings are held in page memory |
 | Data Sharing          | The named service owners receive request data: Torn API gets trader IDs and its key; Weav3r gets item IDs and preferred trader IDs; TornExchange gets its key |
 | Purpose of Use        | Other: check travel status, compare offers, and help the player prepare a trade                                                      |
-| Key Storage & Sharing | Keys are stored locally and sent in request URLs only to their named service; not shared with other users                            |
+| Key Storage & Sharing | Keys use userscript-manager storage or memory until reload and are sent in request URLs only to their named service; not shared with other users |
 | Key Access Level      | Use a Torn API key with Public access; TornExchange key requirements are set by that provider                                        |
 
 ## Torn compliance status

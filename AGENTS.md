@@ -13,7 +13,7 @@ These instructions apply to all scripts and tests in this repository. Read the r
 * [Torn development rules](.agents/skills/torn-dev/SKILL,md)
 * [Torn Greasy Fork userscript standards](.agents/skills/torn-greasyfork-dev/SKILL.md)
 
-The Torn development skill is named `SKILL,md` in this checkout. Read that exact file, along with relevant files under its `resources` directory.
+The Torn development skill is named `SKILL.md` in this checkout. Read that exact file, along with relevant files under its `resources` directory.
 
 ## Userscript requirements
 

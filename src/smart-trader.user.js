@@ -38,6 +38,7 @@
     };
 
     const STORAGE_PREFIX = 'tc_smart_trader_';
+    const API_KEY_STORAGE_KEYS = new Set(['tc_torn_api_key', 'tc_te_api_key']);
     const TORN_STATUS_CACHE_TTL_MS = 60 * 1000;
     const TORN_REQUEST_WINDOW_MS = 60 * 1000;
     const TORN_REQUEST_LIMIT_PER_WINDOW = 50;
@@ -52,16 +53,19 @@
     const PENDING_TRADE_NOTE_TTL_MS = 10 * 60 * 1000;
     const MAX_TRADE_NOTE_LENGTH = 155;
     const TRADE_DESCRIPTION_WAIT_MS = 30 * 1000;
+    const BUYER_ACTION_DEBOUNCE_MS = 400;
 
     const selectedItems = new Map();
     const weav3rResults = new Map();
     const preferredPricelists = new Map();
+    const inMemoryApiKeys = new Map();
     const traderTornStatusCache = new Map();
     const marketplaceRequestsInFlight = new Set();
     const activeTornStatusRequests = new Set();
     const weav3rRequestTimes = [];
     let analysisGeneration = 0;
     let analysisRunning = false;
+    let lastBuyerActionAt = 0;
     let activeMarketplaceQueue = null;
     let analysisExpiryTimer = null;
     let analysisExpiresAt = Infinity;
@@ -77,6 +81,8 @@
     let activeTradePrefillTimeoutId = null;
 
     function getStoredValue(key, fallbackValue) {
+        if (API_KEY_STORAGE_KEYS.has(key)) return getStoredApiKey(key, fallbackValue);
+
         try {
             if (typeof GM_getValue === 'function') {
                 const value = GM_getValue(key, undefined);
@@ -96,7 +102,73 @@
         }
     }
 
+    function getStoredApiKey(key, fallbackValue) {
+        if (inMemoryApiKeys.has(key)) return inMemoryApiKeys.get(key);
+
+        try {
+            if (typeof GM_getValue === 'function') {
+                const value = GM_getValue(key, undefined);
+                if (!value || typeof value.then !== 'function') {
+                    if (value !== undefined) {
+                        inMemoryApiKeys.set(key, value);
+                        removeLegacyApiKey(key);
+                        return value;
+                    }
+                }
+            }
+        } catch {
+            console.warn('[Smart Trader] Userscript API-key storage read failed; using in-memory storage.');
+        }
+
+        const legacyKey = `${STORAGE_PREFIX}${key}`;
+        let legacyValue;
+        try {
+            const storedValue = localStorage.getItem(legacyKey);
+            if (storedValue !== null) legacyValue = JSON.parse(storedValue);
+        } catch {
+            console.warn('[Smart Trader] Legacy API-key storage could not be read.');
+        }
+
+        if (legacyValue === undefined) return fallbackValue;
+
+        inMemoryApiKeys.set(key, legacyValue);
+        try {
+            if (typeof GM_setValue === 'function') {
+                GM_setValue(key, legacyValue);
+            } else {
+                console.warn('[Smart Trader] Userscript API-key storage is unavailable; keeping the key in memory only.');
+            }
+        } catch {
+            console.warn('[Smart Trader] API key could not be migrated to userscript storage; keeping it in memory only.');
+        }
+        removeLegacyApiKey(key);
+        return legacyValue;
+    }
+
+    function removeLegacyApiKey(key) {
+        try {
+            localStorage.removeItem(`${STORAGE_PREFIX}${key}`);
+        } catch {
+            console.warn('[Smart Trader] Legacy API key could not be removed from page storage.');
+        }
+    }
+
     function setStoredValue(key, value) {
+        if (API_KEY_STORAGE_KEYS.has(key)) {
+            inMemoryApiKeys.set(key, value);
+            try {
+                if (typeof GM_setValue === 'function') {
+                    GM_setValue(key, value);
+                    return;
+                }
+            } catch {
+                console.warn('[Smart Trader] Userscript API-key storage write failed; keeping the key in memory only.');
+                return;
+            }
+            console.warn('[Smart Trader] Userscript API-key storage is unavailable; keeping the key in memory only.');
+            return;
+        }
+
         try {
             if (typeof GM_setValue === 'function') {
                 GM_setValue(key, value);
@@ -1365,7 +1437,10 @@
                     <button type="button" class="tc-st-btn tc-st-btn-action" id="tc-st-btn-run">🚀 Find Best Buyers</button>
                 </div>
             </div>
- 
+            <p id="tc-st-api-key-warning" role="status" aria-live="polite" hidden style="background:#4a1c1c; border:1px solid #7a2a2a; color:#e0a0a0; padding:6px 10px; border-radius:3px; margin:6px 0 0; font-size:11px; line-height:1.4;">
+                No Torn Public API key is set. Live travel checks will be unknown, and Active in Torn may exclude traders.
+            </p>
+
             <div id="tc-st-settings-box" class="tc-st-settings-panel">
                 <div style="font-weight:bold; color:#fff; font-size:12px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center;">
                     <span>⚙️ Settings</span>
@@ -1416,10 +1491,10 @@
                 <table aria-label="API key and data disclosure" style="width:100%; table-layout:fixed; border-collapse:collapse; margin-top:8px; font-size:11px; color:#ddd; line-height:1.4;">
                     <caption style="text-align:left; color:#ddd; font-weight:bold; padding:4px 0;">API key and data disclosure</caption>
                     <tbody>
-                        <tr><th scope="row" style="width:115px; text-align:left; vertical-align:top; padding:3px;">Data Storage</th><td style="padding:3px; overflow-wrap:anywhere;">Keys and settings are stored locally until changed or cleared; marketplace listings are held in page memory.</td></tr>
+                        <tr><th scope="row" style="width:115px; text-align:left; vertical-align:top; padding:3px;">Data Storage</th><td style="padding:3px; overflow-wrap:anywhere;">Non-secret settings use userscript-manager storage or localStorage; API keys use userscript-manager storage or memory until reload; listings are held in page memory.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Data Sharing</th><td style="padding:3px; overflow-wrap:anywhere;">Service owners: Torn API receives the Public key and trader IDs; Weav3r receives one item ID per item lookup and one preferred trader ID per pricelist lookup; TornExchange receives its key for a bulk lookup.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Purpose of Use</th><td style="padding:3px; overflow-wrap:anywhere;">Other: verify trader travel status, compare offers, and help prepare a player-initiated trade.</td></tr>
-                        <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Key Storage &amp; Sharing</th><td style="padding:3px; overflow-wrap:anywhere;">Keys are stored locally and sent in request URLs only to the service that uses each key; they are not shared with other users.</td></tr>
+                        <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Key Storage &amp; Sharing</th><td style="padding:3px; overflow-wrap:anywhere;">Keys use userscript-manager storage or memory until reload and are sent only to their named service; they are not shared with other users.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Key Access Level</th><td style="padding:3px; overflow-wrap:anywhere;">Torn API: Public access with profile selection. TornExchange: use the minimum access required by the provider.</td></tr>
                     </tbody>
                 </table>
@@ -1430,7 +1505,7 @@
                     before using either provider.                     External marketplace integrations have not been approved by Torn staff.
                 </p>
             </div>
- 
+
             <div class="tc-st-filters-bar">
                 <!-- Price Rating -->
                 <div class="tc-st-filter-item">
@@ -1450,7 +1525,7 @@
                     </label>
                     <input type="range" id="rng-min-profit" min="50" max="100" />
                 </div>
- 
+
                 <!-- Min Rating -->
                 <div class="tc-st-filter-item">
                     <label for="rng-min-rating">
@@ -1470,7 +1545,7 @@
                     </label>
                     <input type="range" id="rng-min-rating" min="0" max="100" />
                 </div>
- 
+
                 <!-- Min Upvotes -->
                 <div class="tc-st-filter-item">
                     <label for="rng-min-up">
@@ -1490,7 +1565,7 @@
                     </label>
                     <input type="range" id="rng-min-up" min="0" max="100" />
                 </div>
- 
+
                 <!-- Cluster Bonus -->
                 <div class="tc-st-filter-item">
                     <label for="rng-cl-b">
@@ -1509,7 +1584,7 @@
                     </label>
                     <input type="range" id="rng-cl-b" min="0" max="25" />
                 </div>
- 
+
                 <!-- Active in Torn -->
                 <div class="tc-st-filter-item" style="display:flex; flex-direction:column; justify-content:flex-end;">
                     <label style="cursor:pointer; display:flex; align-items:center; justify-content:space-between; margin-bottom:2px;">
@@ -1528,7 +1603,7 @@
                     <div style="font-size:10px; color:#777777; margin-top:2px;">Active &lt; <span id="lbl-active-mins">120</span>m (In Torn)</div>
                 </div>
             </div>
- 
+
             <div id="tc-st-results-container">
                 <div id="tc-st-results-status" role="status" aria-live="polite" aria-atomic="true" style="font-size:12px; margin-bottom:8px; color:#79abdd; font-weight:bold;"></div>
                 <div id="tc-st-cards-deck"></div>
@@ -1601,6 +1676,12 @@
         chkTeEnabled.addEventListener('change', saveCurrentConfig);
 
         const apiKeyInput = panel.querySelector('#tc-st-cfg-api-key');
+        const apiKeyWarning = panel.querySelector('#tc-st-api-key-warning');
+        const updateApiKeyWarning = () => {
+            apiKeyWarning.hidden = Boolean(apiKeyInput.value.trim());
+        };
+        apiKeyInput.addEventListener('input', updateApiKeyWarning);
+        updateApiKeyWarning();
         apiKeyInput.addEventListener('change', saveCurrentConfig);
 
         const teKeyInput = panel.querySelector('#tc-st-cfg-te-key');
@@ -2570,6 +2651,36 @@
         cardsDeck.appendChild(element);
     }
 
+    function renderLimitedTradeCards(trades, unassignedItems, cardsDeck, preferredTraderIds, buyersToShow, benchmarkLabel) {
+        const initialTrades = trades.slice(0, buyersToShow);
+        renderTradeCards(initialTrades, unassignedItems, cardsDeck, preferredTraderIds, false, 0, benchmarkLabel);
+        if (initialTrades.length === trades.length) return;
+
+        const moreButton = document.createElement('button');
+        moreButton.type = 'button';
+        moreButton.className = 'tc-st-btn';
+        moreButton.textContent = `Show more (${trades.length - initialTrades.length})`;
+        const moreCards = document.createElement('div');
+        moreButton.addEventListener(
+            'click',
+            () => {
+                renderTradeCards(
+                    trades.slice(initialTrades.length),
+                    [],
+                    moreCards,
+                    preferredTraderIds,
+                    false,
+                    initialTrades.length,
+                    benchmarkLabel
+                );
+                moreButton.hidden = true;
+            },
+            { once: true }
+        );
+        cardsDeck.appendChild(moreButton);
+        cardsDeck.appendChild(moreCards);
+    }
+
     function renderMarketplaceEvidence(items, traderMap, container, acquisitionMessage = '') {
         const cardsDeck = document.createElement('details');
         cardsDeck.style.cssText = 'clear:both; font-size:12px; overflow-wrap:anywhere; margin-top:10px;';
@@ -2634,14 +2745,30 @@
             });
         }
         appendAnalysisMessage(cardsDeck, `Per-item alternatives: ${formatMoney(result.perItemTotal)} base estimate`, true);
-        renderTradeCards(result.perItemGrouped, result.perItemUnassigned, cardsDeck, preferredTraderIds);
+        const partialBasketTraderIds = new Set(result.partialBaskets.map((basket) => getTraderId(basket.trader)));
+        const uniquePerItemTrades = result.perItemGrouped.filter((trade) => !partialBasketTraderIds.has(getTraderId(trade.trader)));
+        renderLimitedTradeCards(
+            uniquePerItemTrades,
+            result.perItemUnassigned,
+            cardsDeck,
+            preferredTraderIds,
+            config.buyersToShow,
+            'best eligible'
+        );
         appendAnalysisMessage(cardsDeck, 'Optional consolidation comparison', true);
         const consolidatedTotal = result.grouped.reduce((total, trade) => total + trade.total, 0);
         appendAnalysisMessage(
             cardsDeck,
             `Configured cluster bonus: ${formatMoney(consolidatedTotal)}; ${formatMoney(Math.max(0, result.perItemTotal - consolidatedTotal))} less than the best loaded per-item assignments. The grouping bonus is not cash revenue.`
         );
-        renderTradeCards(result.grouped, result.unassigned, cardsDeck, preferredTraderIds, false, 0, 'price-filter benchmark');
+        renderLimitedTradeCards(
+            result.grouped,
+            result.unassigned,
+            cardsDeck,
+            preferredTraderIds,
+            config.buyersToShow,
+            'price-filter benchmark'
+        );
     }
 
     function renderFullBasketBuyers(result, items, preferredTraderIds, buyersToShow, cardsDeck) {
@@ -2766,6 +2893,10 @@
     }
 
     function handleBuyerAnalysisAction() {
+        const now = Date.now();
+        if (now - lastBuyerActionAt < BUYER_ACTION_DEBOUNCE_MS) return;
+        lastBuyerActionAt = now;
+
         if (!analysisRunning) {
             runBuyerAnalysis();
             return;

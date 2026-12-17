@@ -6,7 +6,11 @@ const path = require('node:path');
 const test = require('node:test');
 const vm = require('node:vm');
 
-const sourcePath = path.join(__dirname, '..', 'src', 'smart-trader.user.js');
+const sourcePath = [
+    path.join(__dirname, '..', 'src', 'smart-trader.user.js'),
+    path.join(__dirname, '..', 'src', 'torn-city-smart-trader.user.js')
+].find((candidate) => fs.existsSync(candidate));
+assert.ok(sourcePath, 'userscript source file should exist');
 const source = fs.readFileSync(sourcePath, 'utf8');
 const hookMarker = "    if (document.readyState === 'loading') {";
 const testHook = `    globalThis.__smartTraderTestApi = {
@@ -28,6 +32,7 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         isFreshMarketplaceResult,
         getRowItemName,
         renderPreferredTraders,
+        renderBuyerAlternatives,
         runBuyerAnalysis,
         handleBuyerAnalysisAction,
         acquireMarketplaceDataForAnalysis,
@@ -56,6 +61,74 @@ test('settings explain unknown TornExchange reputation and the consolidation-onl
     assert.match(source, /TornExchange: vote counts unavailable/);
     assert.doesNotMatch(source, /vote_score (?:is mapped|&gt; 0 = 100%)/);
     assert.match(source, /boost applies only to the separate consolidation comparison/);
+    assert.match(source, /tc-st-api-key-warning/);
+});
+
+test('API keys use userscript storage and never persist to page localStorage', () => {
+    const { api, context } = createHarness();
+    const userscriptStorage = configureUserscriptStorage(context);
+    const config = api.getConfig();
+    config.apiKey = 'torn-secret';
+    config.teApiKey = 'te-secret';
+
+    api.saveConfig(config);
+
+    assert.equal(userscriptStorage.get('tc_torn_api_key'), 'torn-secret');
+    assert.equal(userscriptStorage.get('tc_te_api_key'), 'te-secret');
+    assert.equal(context.localStorage.getItem('tc_smart_trader_tc_torn_api_key'), null);
+    assert.equal(context.localStorage.getItem('tc_smart_trader_tc_te_api_key'), null);
+    assert.equal(api.getConfig().apiKey, 'torn-secret');
+    assert.equal(api.getConfig().teApiKey, 'te-secret');
+});
+
+test('legacy API keys migrate to userscript storage and are removed from page localStorage', () => {
+    const { api, context } = createHarness({
+        tc_smart_trader_tc_torn_api_key: JSON.stringify('legacy-torn-secret'),
+        tc_smart_trader_tc_te_api_key: JSON.stringify('legacy-te-secret')
+    });
+    const userscriptStorage = configureUserscriptStorage(context);
+    const config = api.getConfig();
+
+    assert.equal(config.apiKey, 'legacy-torn-secret');
+    assert.equal(config.teApiKey, 'legacy-te-secret');
+    assert.equal(userscriptStorage.get('tc_torn_api_key'), 'legacy-torn-secret');
+    assert.equal(userscriptStorage.get('tc_te_api_key'), 'legacy-te-secret');
+    assert.equal(context.localStorage.getItem('tc_smart_trader_tc_torn_api_key'), null);
+    assert.equal(context.localStorage.getItem('tc_smart_trader_tc_te_api_key'), null);
+});
+
+test('userscript storage failures keep API keys in memory without a localStorage fallback', () => {
+    const { api, context } = createHarness();
+    context.GM_getValue = (key, fallbackValue) => fallbackValue;
+    context.GM_setValue = () => {
+        throw new Error('userscript storage unavailable');
+    };
+    const config = api.getConfig();
+    config.apiKey = 'torn-secret';
+    config.teApiKey = 'te-secret';
+
+    api.saveConfig(config);
+
+    assert.equal(api.getConfig().apiKey, 'torn-secret');
+    assert.equal(api.getConfig().teApiKey, 'te-secret');
+    assert.equal(context.localStorage.getItem('tc_smart_trader_tc_torn_api_key'), null);
+    assert.equal(context.localStorage.getItem('tc_smart_trader_tc_te_api_key'), null);
+});
+
+test('legacy API keys use memory only when userscript storage is unavailable', () => {
+    const { api, context } = createHarness({
+        tc_smart_trader_tc_torn_api_key: JSON.stringify('legacy-torn-secret'),
+        tc_smart_trader_tc_te_api_key: JSON.stringify('legacy-te-secret')
+    });
+
+    const config = api.getConfig();
+
+    assert.equal(config.apiKey, 'legacy-torn-secret');
+    assert.equal(config.teApiKey, 'legacy-te-secret');
+    assert.equal(context.localStorage.getItem('tc_smart_trader_tc_torn_api_key'), null);
+    assert.equal(context.localStorage.getItem('tc_smart_trader_tc_te_api_key'), null);
+    assert.equal(api.getConfig().apiKey, 'legacy-torn-secret');
+    assert.equal(api.getConfig().teApiKey, 'legacy-te-secret');
 });
 
 class FakeEvent {
@@ -138,6 +211,9 @@ function createHarness(storageEntries = {}, elements = {}) {
             },
             setItem(key, value) {
                 storage.set(key, value);
+            },
+            removeItem(key) {
+                storage.delete(key);
             }
         },
         URL,
@@ -163,6 +239,13 @@ function createHarness(storageEntries = {}, elements = {}) {
     vm.runInNewContext(instrumentedSource, context, { filename: sourcePath });
 
     return { api: context.__smartTraderTestApi, context };
+}
+
+function configureUserscriptStorage(context, entries = {}) {
+    const storage = new Map(Object.entries(entries));
+    context.GM_getValue = (key, fallbackValue) => (storage.has(key) ? storage.get(key) : fallbackValue);
+    context.GM_setValue = (key, value) => storage.set(key, value);
+    return storage;
 }
 
 function makeElement() {
@@ -196,6 +279,144 @@ test('row item name prefers the specific name element over the outer wrapper', (
     assert.equal(api.getRowItemName(emptyNameRow, 367), 'Feathery Hotel Coupon');
 
     assert.equal(api.getRowItemName(createRow({}), 42), 'Item #42');
+});
+
+test('rapid buyer-action clicks do not cancel the search just started', () => {
+    const status = makeElement();
+    const { api, context } = createHarness(
+        { tc_smart_trader_tc_active_only: 'false' },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': makeElement()
+        }
+    );
+    api.selectedItems.set(42, { id: 42, name: 'Test item', sellQty: 1 });
+    context.GM_xmlhttpRequest = () => ({ abort() {} });
+
+    api.handleBuyerAnalysisAction();
+    api.handleBuyerAnalysisAction();
+
+    assert.doesNotMatch(status.textContent, /stopping|cancelled/i);
+});
+
+test('per-item results omit traders already shown in partial-basket results', () => {
+    const { api } = createHarness();
+    const cardsDeck = makeElement();
+    const items = [
+        { id: 42, name: 'First item', sellQty: 1 },
+        { id: 43, name: 'Second item', sellQty: 1 }
+    ];
+    const makeTrader = (id, name) => ({
+        player_id: id,
+        player_name: name,
+        source: 'weav3r',
+        rating: { upvotes: 10, downvotes: 0 }
+    });
+    const partialTrader = makeTrader(123, 'Partial trader');
+    const distinctTrader = makeTrader(456, 'Distinct trader');
+    const makeTrade = (trader) => ({
+        trader,
+        items: [
+            {
+                item: items[0],
+                trader,
+                unitPrice: 100,
+                totalPrice: 100,
+                maxPrice: 100,
+                diffCashUnit: 0,
+                diffCashTotal: 0,
+                diffPct: 0,
+                isBestFit: true
+            }
+        ],
+        total: 100
+    });
+
+    api.renderBuyerAlternatives(
+        {
+            baskets: [],
+            partialBaskets: [{ trader: partialTrader, items: [{ item: items[0] }], total: 100 }],
+            perItemGrouped: [makeTrade(partialTrader), makeTrade(distinctTrader)],
+            perItemUnassigned: [],
+            perItemTotal: 200,
+            grouped: [],
+            unassigned: []
+        },
+        items,
+        { preferredTraderIds: [], buyersToShow: 3 },
+        {},
+        cardsDeck
+    );
+
+    const tradeCards = cardsDeck.children.filter((child) => child.className === 'tc-st-trade-card');
+    assert.equal(tradeCards.length, 1);
+    const tradeNumber = tradeCards[0].children[0].children[0].children[0];
+    const profileLink = tradeNumber.children.find((child) => child.href);
+    assert.match(profileLink.href, /XID=456/);
+});
+
+test('per-item and consolidation sections show the configured number of cards with expandable remainder', () => {
+    const { api } = createHarness();
+    const cardsDeck = makeElement();
+    const items = [
+        { id: 42, name: 'First item', sellQty: 1 },
+        { id: 43, name: 'Second item', sellQty: 1 }
+    ];
+    const trades = [123, 456, 789].map((id) => {
+        const trader = {
+            player_id: id,
+            player_name: `Trader ${id}`,
+            source: 'weav3r',
+            rating: { upvotes: 10, downvotes: 0 }
+        };
+        return {
+            trader,
+            items: [
+                {
+                    item: items[0],
+                    trader,
+                    unitPrice: 100,
+                    totalPrice: 100,
+                    maxPrice: 100,
+                    diffCashUnit: 0,
+                    diffCashTotal: 0,
+                    diffPct: 0,
+                    isBestFit: true
+                }
+            ],
+            total: 100
+        };
+    });
+
+    api.renderBuyerAlternatives(
+        {
+            baskets: [],
+            partialBaskets: [],
+            perItemGrouped: trades,
+            perItemUnassigned: [],
+            perItemTotal: 300,
+            grouped: trades,
+            unassigned: []
+        },
+        items,
+        { preferredTraderIds: [], buyersToShow: 1 },
+        {},
+        cardsDeck
+    );
+
+    const moreButtons = cardsDeck.children.filter((child) => child.className === 'tc-st-btn');
+    assert.deepEqual(
+        moreButtons.map((button) => button.textContent),
+        ['Show more (2)', 'Show more (2)']
+    );
+    assert.equal(cardsDeck.children.filter((child) => child.className === 'tc-st-trade-card').length, 2);
+
+    moreButtons[0].listeners.click();
+
+    assert.equal(moreButtons[0].hidden, true);
+    assert.equal(moreButtons[1].hidden, undefined);
 });
 
 test('activity filter treats missing and future timestamps as unknown', () => {

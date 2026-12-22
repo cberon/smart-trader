@@ -2,6 +2,13 @@
 
 All notable changes to the Torn City Smart Trader userscript are recorded here. Versions follow [Semantic Versioning](https://semver.org/) and match the `@version` header in [src/smart-trader.user.js](src/smart-trader.user.js).
 
+## Unreleased
+
+### Changed
+
+- Bypass the browser cache on the first Weav3r item lookup instead of repeating an expired response in the same search.
+- Show a limited number of outdated prices as explicitly unfiltered comparisons when an item has no fresh offers, and shorten stale-price details.
+
 ## [5.12.1] - 2026-12-09
 
 ### Fixed

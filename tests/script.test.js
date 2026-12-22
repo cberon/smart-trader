@@ -621,7 +621,7 @@ test('per-item results include actionable cards for traders shown in partial-bas
     api.renderBuyerAlternatives(
         {
             baskets: [],
-            partialBaskets: [{ trader: partialTrader, items: [{ item: items[0] }], total: 100 }],
+            partialBaskets: [makeTrade(partialTrader)],
             perItemGrouped: [makeTrade(partialTrader), makeTrade(distinctTrader)],
             perItemUnassigned: [],
             perItemTotal: 200,
@@ -635,13 +635,68 @@ test('per-item results include actionable cards for traders shown in partial-bas
     );
 
     const tradeCards = cardsDeck.children.filter((child) => child.className === 'tc-st-trade-card');
-    assert.equal(tradeCards.length, 2);
+    assert.equal(tradeCards.length, 3);
     const profileIds = tradeCards.map((card) => {
         const tradeNumber = card.children[0].children[0].children[0];
         return tradeNumber.children.find((child) => child.href).href;
     });
     assert.match(profileIds[0], /XID=123/);
-    assert.match(profileIds[1], /XID=456/);
+    assert.match(profileIds[1], /XID=123/);
+    assert.match(profileIds[2], /XID=456/);
+});
+
+test('partial baskets are limited, expandable, and trade only their covered items', () => {
+    const { api } = createHarness();
+    const cardsDeck = makeElement();
+    const items = [
+        { id: 42, name: 'First item', sellQty: 2 },
+        { id: 43, name: 'Second item', sellQty: 1 }
+    ];
+    const partialBaskets = [123, 456, 789].map((id) => {
+        const trader = { player_id: id, player_name: `Trader ${id}`, source: 'weav3r', rating: { upvotes: 1, downvotes: 0 } };
+        return {
+            trader,
+            items: [
+                {
+                    item: items[0],
+                    trader,
+                    unitPrice: 100,
+                    totalPrice: 200,
+                    maxPrice: 100,
+                    diffCashUnit: 0,
+                    diffCashTotal: 0,
+                    diffPct: 0,
+                    isBestFit: true
+                }
+            ],
+            total: 200
+        };
+    });
+
+    api.renderBuyerAlternatives(
+        { baskets: [], partialBaskets, perItemGrouped: [], perItemUnassigned: [], perItemTotal: 0, grouped: [], unassigned: [] },
+        items,
+        { preferredTraderIds: [], buyersToShow: 1 },
+        {},
+        cardsDeck
+    );
+
+    const card = cardsDeck.children.find((child) => child.className === 'tc-st-trade-card');
+    assert.equal(cardsDeck.children.filter((child) => child.className === 'tc-st-trade-card').length, 1);
+    assert.ok(card.children.some((child) => child.textContent === 'Not included: Second item.'));
+    const actions = card.children[0].children[1].children;
+    assert.deepEqual(
+        actions.map((action) => action.textContent),
+        ['Copy Items', 'Copy Note', 'Start Trade']
+    );
+    assert.match(decodeURIComponent(actions[2].href), /userID=123&description=2x First item: \$100 each/);
+    assert.doesNotMatch(decodeURIComponent(actions[2].href), /Second item/);
+    const more = cardsDeck.children.find((child) => child.textContent === 'Show more (2)');
+    const moreCards = cardsDeck.children[cardsDeck.children.indexOf(more) + 1];
+    more.listeners.click();
+    assert.equal(moreCards.children.length, 2);
+    assert.equal(more.hidden, true);
+    assert.match(moreCards.children[1].children[0].children[1].children[2].href, /userID=789/);
 });
 
 test('per-item and consolidation sections show the configured number of cards with expandable remainder', () => {
@@ -776,6 +831,46 @@ test('Torn status success is reused from the short-lived cache', async () => {
     assert.equal(first.state, 'in_torn');
     assert.equal(second.state, 'in_torn');
     assert.equal(requestCount, 1);
+});
+
+test('Torn status records online, idle, offline and unknown without inferring missing activity', async () => {
+    const { api, context } = createHarness();
+    let online;
+    context.GM_xmlhttpRequest = (options) =>
+        options.onload({ status: 200, responseText: JSON.stringify({ status: { state: 'Abroad' }, last_action: { status: online } }) });
+    for (const [id, value, expected] of [
+        [1, 'Online', 'online'],
+        [2, 'Idle', 'idle'],
+        [3, 'Offline', 'offline'],
+        [4, undefined, 'unknown']
+    ]) {
+        online = value;
+        const result = await api.verifyTraderLiveStatus(id, '1234567890abcdef', new Map());
+        assert.equal(result.online, expected);
+        assert.equal(result.state, 'traveling');
+    }
+});
+
+test('preferred badges show status, location, fresh coverage, and failure guidance', () => {
+    const { api } = createHarness();
+    const items = [{ id: 42, name: 'Item', sellQty: 1 }];
+    api.preferredPricelists.set(123, { status: 'success', timestamp: Date.now(), prices: new Map([[42, { price: 100 }]]) });
+    for (const state of ['online', 'idle', 'offline', 'unknown']) {
+        const card = makeElement();
+        api.fillPreferredTraderCard(card, 123, items, {}, { online: state, state: 'traveling', timestamp: Date.now() });
+        const badges = card.children[0].children[0].children[0].children;
+        assert.deepEqual(
+            badges.map((badge) => badge.textContent),
+            [`Online status: ${state}`, 'Traveling or abroad', '1/1 fresh prices']
+        );
+        assert.match(badges[0].title, /Torn API checked/);
+    }
+    const card = makeElement();
+    api.fillPreferredTraderCard(card, 123, items, {}, { state: 'unknown', error: 'Torn API key error 2; edit the key before retrying.' });
+    const badges = card.children[0].children[0].children[0].children;
+    assert.match(badges[0].title, /key error 2/);
+    assert.equal(badges[1].textContent, 'Location unknown');
+    assert.match(card.children[0].children[0].children[1].textContent, /key error 2/);
 });
 
 test('Torn status checks use bounded concurrency and stop at the analysis deadline', async () => {
@@ -1202,6 +1297,38 @@ test('buyer analysis explains missing basket items from fresh cached results wit
                 child.textContent.includes("Missing from this trader's loaded data: Missing item.")
         )
     );
+});
+
+test('analysis checks preferred trader status even when filters are off and no offers exist', async () => {
+    const cardsDeck = makeElement();
+    const { api, context } = createHarness(
+        { tc_smart_trader_tc_preferred_trader_ids: JSON.stringify([123]) },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': makeElement(),
+            'tc-st-cards-deck': cardsDeck
+        }
+    );
+    configureUserscriptStorage(context, { tc_torn_api_key: '1234567890abcdef' });
+    api.selectedItems.set(42, { id: 42, name: 'Item', sellQty: 1 });
+    api.weav3rResults.set(42, { status: 'success', timestamp: Date.now(), traders: [] });
+    api.preferredPricelists.set(123, { status: 'success', timestamp: Date.now(), prices: new Map() });
+    const requests = [];
+    context.GM_xmlhttpRequest = (options) => {
+        requests.push(options.url);
+        options.onload({ status: 200, responseText: JSON.stringify({ status: { state: 'Okay' }, last_action: { status: 'Online' } }) });
+    };
+
+    await api.runBuyerAnalysis();
+
+    assert.equal(requests.length, 1);
+    assert.match(requests[0], /^https:\/\/api\.torn\.com\/user\/123\?/);
+    const card = cardsDeck.children.find((child) => child.className === 'tc-st-trade-card');
+    const badges = card.children[0].children[0].children[0].children;
+    assert.equal(badges[0].textContent, 'Online status: online');
+    assert.equal(badges[1].textContent, 'In Torn');
+    assert.equal(badges[2].textContent, '0/1 fresh prices');
 });
 
 test('Find Best Buyers loads missing item offers, preferred pricelists, and enabled TornExchange data, then reuses cache', async () => {

@@ -587,6 +587,9 @@
 
             const result = {
                 state: ['traveling', 'abroad'].includes(state.toLowerCase()) ? 'traveling' : 'in_torn',
+                online: ['online', 'idle', 'offline'].includes(String(response.last_action?.status).toLowerCase())
+                    ? response.last_action.status.toLowerCase()
+                    : 'unknown',
                 timestamp: Date.now()
             };
             traderTornStatusCache.set(playerId, result);
@@ -823,13 +826,12 @@
         return upvotes >= config.minUpvotes && ratingPct >= config.minRatingPct;
     }
 
-    async function groupTradesAsync(items, traderMap, config, onStatusUpdate) {
+    async function groupTradesAsync(items, traderMap, config, onStatusUpdate, runStatusCache = new Map()) {
         const trades = {};
         const eligibleByItem = new Map();
         const unassigned = [];
         const maxAgeSec = (config.lastActionMinutes || 120) * 60;
         const deadlineAt = Date.now() + TORN_STATUS_ANALYSIS_DEADLINE_MS;
-        const runStatusCache = new Map();
         const statusErrors = new Set();
         let unknownActivityCount = 0;
         const generation = analysisGeneration;
@@ -1470,7 +1472,7 @@
                 </div>
             </div>
             <p id="tc-st-api-key-warning" role="status" aria-live="polite" hidden style="background:#4a1c1c; border:1px solid #7a2a2a; color:#e0a0a0; padding:6px 10px; border-radius:3px; margin:6px 0 0; font-size:11px; line-height:1.4;">
-                No Torn Public API key is set. Live travel checks will be unknown, and Active in Torn may exclude traders.
+                No Torn Public API key is set. Travel and preferred trader online status will be unknown, and Active in Torn may exclude traders.
             </p>
 
             <div id="tc-st-settings-box" class="tc-st-settings-panel">
@@ -1482,7 +1484,7 @@
                     <div>
                         <label for="tc-st-cfg-api-key" style="font-size:11px; color:#aaa; display:block; margin-bottom:3px;">Torn Public API Key</label>
                         <input type="password" id="tc-st-cfg-api-key" autocomplete="off" placeholder="Paste API Key here..." style="width:100%; box-sizing:border-box; height:22px; background:#0d0d0d; border:1px solid #333; color:#fff; font-size:11px; padding:0 6px; border-radius:3px;" />
-                        <span style="font-size:10px; color:#777; display:block; margin-top:2px;">Used only for the Torn API profile selection to check travel status. A Public-level key is sufficient.</span>
+                        <span style="font-size:10px; color:#777; display:block; margin-top:2px;">Used only for the Torn API profile selection to check travel and preferred trader online status. A Public-level key is sufficient.</span>
                     </div>
                     <div>
                         <label for="tc-st-cfg-te-key" style="font-size:11px; color:#aaa; display:block; margin-bottom:3px;">TornExchange API Key (optional)</label>
@@ -1512,7 +1514,7 @@
                 </div>
                 <fieldset style="border:1px solid #333; margin:10px 0 0; padding:8px; min-width:0;">
                     <legend>Preferred Weav3r traders</legend>
-                    <p style="font-size:10px; color:#aaa; margin:0 0 6px;">Enter up to three different Torn player IDs. Comparisons use loaded Weav3r offers and do not verify filters or live status.</p>
+                    <p style="font-size:10px; color:#aaa; margin:0 0 6px;">Enter up to three different Torn player IDs. Comparisons do not apply filters. Find Best Buyers checks their status with the Torn API when a key is available.</p>
                     <div style="display:flex; flex-wrap:wrap; gap:8px;">
                         <label style="flex:1 1 120px; min-width:0;">Trader 1 ID <input type="text" inputmode="numeric" id="tc-st-preferred-1" style="width:100%; box-sizing:border-box;" /></label>
                         <label style="flex:1 1 120px; min-width:0;">Trader 2 ID <input type="text" inputmode="numeric" id="tc-st-preferred-2" style="width:100%; box-sizing:border-box;" /></label>
@@ -1525,7 +1527,7 @@
                     <tbody>
                         <tr><th scope="row" style="width:115px; text-align:left; vertical-align:top; padding:3px;">Data Storage</th><td style="padding:3px; overflow-wrap:anywhere;">Non-secret settings use userscript-manager storage or localStorage; API keys use userscript-manager storage or memory until reload; listings are held in page memory.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Data Sharing</th><td style="padding:3px; overflow-wrap:anywhere;">Service owners: Torn API receives the Public key and trader IDs; Weav3r receives one item ID per item lookup and one preferred trader ID per pricelist lookup; TornExchange receives its key for a bulk lookup.</td></tr>
-                        <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Purpose of Use</th><td style="padding:3px; overflow-wrap:anywhere;">Other: verify trader travel status, compare offers, and help prepare a player-initiated trade.</td></tr>
+                        <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Purpose of Use</th><td style="padding:3px; overflow-wrap:anywhere;">Other: check trader travel and preferred trader online status, compare offers, and help prepare a player-initiated trade.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Key Storage &amp; Sharing</th><td style="padding:3px; overflow-wrap:anywhere;">Keys use userscript-manager storage or memory until reload and are sent only to their named service; they are not shared with other users.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Key Access Level</th><td style="padding:3px; overflow-wrap:anywhere;">Torn API: Public access with profile selection. TornExchange: use the minimum access required by the provider.</td></tr>
                     </tbody>
@@ -2336,7 +2338,7 @@
         return tradeLink;
     }
 
-    function renderPreferredTraders(items, traderMap, preferredTraderIds, cardsDeck, displayedTrades = []) {
+    function renderPreferredTraders(items, traderMap, preferredTraderIds, cardsDeck, displayedTrades = [], preferredStatuses = new Map()) {
         if (preferredTraderIds.length === 0) return;
 
         const heading = document.createElement('div');
@@ -2348,7 +2350,7 @@
         const explanation = document.createElement('p');
         explanation.style.cssText = 'font-size:11px; line-height:1.4; color:#aaa; margin:0 0 8px;';
         explanation.textContent =
-            'Preferred prices compare with the highest loaded offer per item before filters; best eligible buyers use filtered offers. Preferred prices and live status are not verified; check before trading.';
+            'Preferred prices compare with loaded offers before filters and are not recommendations. Status badges show the last Torn API check, not price eligibility. Confirm prices and availability before trading.';
         cardsDeck.appendChild(explanation);
 
         const alreadyShown = document.createElement('details');
@@ -2359,7 +2361,7 @@
         preferredTraderIds.forEach((traderId) => {
             const card = document.createElement('div');
             card.className = 'tc-st-trade-card';
-            fillPreferredTraderCard(card, traderId, items, traderMap);
+            fillPreferredTraderCard(card, traderId, items, traderMap, preferredStatuses.get(traderId));
             const displayedTrade = displayedTrades.find((trade) => getTraderId(trade.trader) === traderId);
             const offers = getPreferredOffers(traderId, items);
             const matchesDisplayedTrade =
@@ -2505,7 +2507,7 @@
         }
     }
 
-    function fillPreferredTraderCard(card, traderId, items, traderMap) {
+    function fillPreferredTraderCard(card, traderId, items, traderMap, status = null) {
         card.replaceChildren();
         const offers = getPreferredOffers(traderId, items);
         const knownName = findKnownTraderName(traderId);
@@ -2514,6 +2516,36 @@
         const name = document.createElement('strong');
         name.style.cssText = 'flex:1 1 140px; min-width:0; overflow-wrap:anywhere;';
         name.textContent = knownName ? `${knownName} [${traderId}]` : `Trader #${traderId}`;
+        const badges = document.createElement('span');
+        badges.className = 'tc-st-card-details';
+        const online = status?.online ?? 'unknown';
+        badges.appendChild(
+            createBadge(
+                `Online status: ${online}`,
+                online === 'online' ? 'tc-st-badge-up' : 'tc-st-badge-items',
+                status?.timestamp
+                    ? `Torn API checked at ${new Date(status.timestamp).toLocaleTimeString()}.`
+                    : (status?.error ?? 'Online status unavailable. Run Find Best Buyers to check.')
+            )
+        );
+        badges.appendChild(
+            createBadge(
+                status?.state === 'in_torn' ? 'In Torn' : status?.state === 'traveling' ? 'Traveling or abroad' : 'Location unknown',
+                'tc-st-badge-items',
+                'Location from the Torn API; preferred prices are not checked against the selected filters.'
+            )
+        );
+        badges.appendChild(
+            createBadge(
+                `${offers.filter((offer) => offer.price > 0 && !offer.stale).length}/${items.length} fresh prices`,
+                'tc-st-badge-items'
+            )
+        );
+        const statusDetail = document.createElement('span');
+        statusDetail.style.cssText = 'display:block; font-size:10px; font-weight:normal; color:#aaa;';
+        statusDetail.textContent = status?.timestamp
+            ? `Status checked at ${new Date(status.timestamp).toLocaleTimeString()}.`
+            : (status?.error ?? 'Status has not been checked.');
         const tradeNote = buildTradeNote(
             offers
                 .filter((offer) => offer.price > 0 && !offer.stale)
@@ -2523,7 +2555,9 @@
         titleActions.className = 'tc-st-card-actions';
         if (tradeNote) titleActions.appendChild(createCopyNoteButton(tradeNote));
         titleActions.appendChild(createTradeLink(traderId, tradeNote));
-        titleActions.appendChild(createPricelistButton(traderId, () => fillPreferredTraderCard(card, traderId, items, traderMap)));
+        titleActions.appendChild(createPricelistButton(traderId, () => fillPreferredTraderCard(card, traderId, items, traderMap, status)));
+        name.appendChild(badges);
+        name.appendChild(statusDetail);
         title.append(name, titleActions);
         card.appendChild(title);
 
@@ -2567,7 +2601,8 @@
         preferredTraderIds = [],
         singleItemBuyers = false,
         startIndex = 0,
-        benchmarkLabel = 'best eligible'
+        benchmarkLabel = 'best eligible',
+        allItems = null
     ) {
         groupedTrades.forEach((trade, index) => {
             const trader = trade.trader;
@@ -2709,6 +2744,13 @@
             });
             card.appendChild(itemList);
 
+            if (allItems) {
+                const missing = allItems.filter((item) => !trade.items.some((entry) => entry.item.id === item.id));
+                const note = document.createElement('p');
+                note.textContent = `Not included: ${missing.map((item) => item.name).join(', ')}.`;
+                card.appendChild(note);
+            }
+
             if (trade.items.length > 1) {
                 const subtotal = document.createElement('div');
                 subtotal.style.cssText = 'text-align:right; margin-top:6px; font-size:13px; font-weight:bold;';
@@ -2738,9 +2780,17 @@
         cardsDeck.appendChild(element);
     }
 
-    function renderLimitedTradeCards(trades, unassignedItems, cardsDeck, preferredTraderIds, buyersToShow, benchmarkLabel) {
+    function renderLimitedTradeCards(
+        trades,
+        unassignedItems,
+        cardsDeck,
+        preferredTraderIds,
+        buyersToShow,
+        benchmarkLabel,
+        allItems = null
+    ) {
         const initialTrades = trades.slice(0, buyersToShow);
-        renderTradeCards(initialTrades, unassignedItems, cardsDeck, preferredTraderIds, false, 0, benchmarkLabel);
+        renderTradeCards(initialTrades, unassignedItems, cardsDeck, preferredTraderIds, false, 0, benchmarkLabel, allItems);
         if (initialTrades.length === trades.length) return;
 
         const moreButton = document.createElement('button');
@@ -2758,7 +2808,8 @@
                     preferredTraderIds,
                     false,
                     initialTrades.length,
-                    benchmarkLabel
+                    benchmarkLabel,
+                    allItems
                 );
                 moreButton.hidden = true;
             },
@@ -2815,21 +2866,22 @@
         });
     }
 
-    function renderBuyerAlternatives(result, items, config, traderMap, cardsDeck) {
+    function renderBuyerAlternatives(result, items, config, traderMap, cardsDeck, preferredStatuses = new Map()) {
         const { preferredTraderIds } = config;
         const displayedTrades = renderFullBasketBuyers(result, items, preferredTraderIds, config.buyersToShow, cardsDeck);
-        renderPreferredTraders(items, traderMap, preferredTraderIds, cardsDeck, displayedTrades);
+        renderPreferredTraders(items, traderMap, preferredTraderIds, cardsDeck, displayedTrades, preferredStatuses);
         if (items.length === 1) return;
         if (result.partialBaskets.length > 0) {
             appendAnalysisMessage(cardsDeck, 'Partial baskets (not full-basket recommendations)', true);
-            result.partialBaskets.forEach((basket) => {
-                const missing = items.filter((item) => !basket.items.some((entry) => entry.item.id === item.id));
-                const quantity = basket.items.reduce((total, entry) => total + entry.item.sellQty, 0);
-                appendAnalysisMessage(
-                    cardsDeck,
-                    `${getTraderName(basket.trader)} [${getTraderId(basket.trader)}]: ${basket.items.length}/${items.length} items, ${formatNum(quantity)} units; ${formatMoney(basket.total)} partial base estimate. Missing eligible fresh offers: ${missing.map((item) => item.name).join(', ')} (missing, stale, filtered or unverified).`
-                );
-            });
+            appendAnalysisMessage(
+                cardsDeck,
+                'These are alternative partial trades, not a combined plan; check for overlapping items before trading. Only listed items are included in each estimate.'
+            );
+            appendAnalysisMessage(
+                cardsDeck,
+                'Other selected items have no eligible offer from that buyer in the loaded data. Refresh outdated offers or review your filters; see Marketplace details for source warnings.'
+            );
+            renderLimitedTradeCards(result.partialBaskets, [], cardsDeck, preferredTraderIds, config.buyersToShow, 'best eligible', items);
         }
         appendAnalysisMessage(cardsDeck, `Per-item alternatives: ${formatMoney(result.perItemTotal)} base estimate`, true);
         renderLimitedTradeCards(
@@ -2968,9 +3020,7 @@
         const missingText =
             missing.length > 0 ? ` Missing from this trader's loaded data: ${missing.map((item) => item.name).join(', ')}.` : '';
         const preferredNote =
-            mostCovered.preferredItemIds.size > 0
-                ? ' Preferred-trader prices are not checked against eligibility filters or live status.'
-                : '';
+            mostCovered.preferredItemIds.size > 0 ? ' Preferred-trader prices are not filtered by eligibility or status.' : '';
         appendAnalysisMessage(
             cardsDeck,
             `Most loaded coverage: ${traderName} has prices for ${mostCovered.itemIds.size}/${items.length} selected items (${evidence.join(' and ')}).${missingText}${preferredNote}`
@@ -3072,6 +3122,15 @@
             });
 
             const hasCurrentTornExchangeData = config.teEnabled && isFreshMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS);
+            const preferredStatuses = new Map();
+            const preferredDeadline = Date.now() + TORN_STATUS_ANALYSIS_DEADLINE_MS;
+            await Promise.all(
+                config.preferredTraderIds.map(async (traderId) => {
+                    const status = await verifyTraderLiveStatus(traderId, config.apiKey, preferredStatuses, preferredDeadline);
+                    preferredStatuses.set(traderId, status);
+                })
+            );
+            if (currentGeneration !== analysisGeneration) return;
             const hasMarketplaceData = items.some(
                 (item) => isFreshMarketplaceResult(weav3rResults.get(item.id)) || hasCurrentTornExchangeData
             );
@@ -3081,7 +3140,7 @@
                 prompt.textContent =
                     'Fresh marketplace offers are unavailable. Try Find Best Buyers again shortly. Preferred-trader prices below are comparisons only.';
                 cardsDeck.appendChild(prompt);
-                renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck);
+                renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck, [], preferredStatuses);
                 renderMarketplaceEvidence(items, traderMap, cardsDeck, acquisition.message);
                 statusEl.textContent = acquisition.cancelled
                     ? 'Search cancelled; analyzing data already loaded. No fresh offers are available.'
@@ -3089,12 +3148,18 @@
                 return;
             }
 
-            const result = await groupTradesAsync(items, traderMap, config, (message) => {
-                if (currentGeneration === analysisGeneration) statusEl.textContent = message;
-            });
+            const result = await groupTradesAsync(
+                items,
+                traderMap,
+                config,
+                (message) => {
+                    if (currentGeneration === analysisGeneration) statusEl.textContent = message;
+                },
+                preferredStatuses
+            );
             if (currentGeneration !== analysisGeneration) return;
 
-            renderBuyerAlternatives(result, items, config, traderMap, cardsDeck);
+            renderBuyerAlternatives(result, items, config, traderMap, cardsDeck, preferredStatuses);
             renderMarketplaceEvidence(items, traderMap, cardsDeck, acquisition.message);
             if (result.grouped.length === 0) {
                 const emptyMessage = document.createElement('p');

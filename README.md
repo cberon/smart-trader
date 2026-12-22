@@ -30,6 +30,8 @@ Recommendations are **best among loaded eligible offers**, not a guarantee of th
 
 For one selected item, results show top buyers without repeating the per-item and consolidation comparisons. The initial buyer list defaults to three; **Show more** reveals the remaining loaded results without another request. Preferred comparisons follow the initial buyer list. Matching comparisons for preferred buyers already shown are collapsed but remain available for pricelist refreshes. Different prices, bulk-price notices, and pricelist failures remain visible.
 
+For multiple items, partial-basket alternatives use the same initial limit and provide trade links for their listed items. They are alternatives, not an automatically combined plan: check for overlapping items before starting multiple trades. Items not included have no eligible offer from that buyer in the loaded data; refresh outdated results or review filters and Marketplace details.
+
 Item results, preferred pricelists, and TornExchange listings expire locally after five minutes. The next search refreshes expired data. If a Weav3r item response is already expired, that user-started search retries the item once with HTTP caching disabled, within the same request cap and Stop Search controls. It does not retry failed requests or HTTP 429 responses. If offers remain outdated or unavailable, a short notice replaces recommendations; expand **Marketplace details** for data ages, warnings and stale estimates. Outdated prices never qualify as recommendations. Individual refresh buttons still make one request per click.
 
 The script retains base prices and optional bulk-pricing fields. Bulk payout semantics have not been confirmed, so calculations and trade notes use **base-price estimates only** and warn when loaded pricelists contain bulk prices. Review prices with the trader before trading.
@@ -42,7 +44,7 @@ The **Start Trade** link carries the trade description in its URL fragment so th
 2. Create a new userscript in its dashboard.
 3. Copy the contents of [src/smart-trader.user.js](src/smart-trader.user.js) into the editor and save.
 4. Open your Torn inventory page, select items, configure optional sources and preferred traders, then use **Find Best Buyers**.
-5. Add a Torn API key in Settings for API-based live travel checks. Add a TornExchange key only if you choose to enable that source. Click Find Best Buyers to load missing marketplace data.
+5. Add a Torn API key in Settings for travel and preferred trader online status checks. Add a TornExchange key only if you choose to enable that source. Click Find Best Buyers to load missing marketplace data.
 
 The script requires the permissions listed in its metadata: cross-origin requests, userscript storage, and injected styles. Review these permissions and the data disclosures below before entering API keys. One Find Best Buyers click can initiate multiple sequential requests to external marketplace providers.
 
@@ -55,7 +57,7 @@ The script requires the permissions listed in its metadata: cross-origin request
 - **Max Inactivity Window** sets the activity lookback period.
 - **Buyers to show** controls how many ranked buyers initially appear, from 1 to 10. An empty value defaults to 3; **Show more** reveals all remaining loaded buyers.
 - **Query TornExchange** enables or disables its optional listing source. When enabled with a key, Find Best Buyers loads its bulk listings if the cache is stale; the separate Settings button remains available for manual refresh.
-- **Preferred Weav3r traders** accepts up to three unique Torn player IDs. Find Best Buyers loads their missing or expired pricelists alongside item offers. Comparisons show per-item and quantity-adjusted differences, even when filters would exclude a trader. They do not verify live status or indicate that a trader is eligible, and missing or failed lookups are shown separately. A newer fresh pricelist takes precedence over an older item quote for that preferred comparison. Pricelist prices are labelled "(Weav3r pricelist)"; only fresh prices are included in the trader's trade note. Individual **Load pricelist** buttons remain available for refreshes.
+- **Preferred Weav3r traders** accepts up to three unique Torn player IDs. Find Best Buyers loads their missing or expired pricelists alongside item offers and checks their online and location status via the Torn API when a key is available. Badges show the last check or unknown; status can change. Comparisons show per-item and quantity-adjusted differences, even when filters would exclude a trader; status does not establish price eligibility. Missing or failed lookups are shown separately. A newer fresh pricelist takes precedence over an older item quote for that preferred comparison. Pricelist prices are labelled "(Weav3r pricelist)"; only fresh prices are included in the trader's trade note. Individual **Load pricelist** buttons remain available for refreshes.
 
 Cross-provider identity requires a valid Torn player ID. Names alone cannot establish that two offers come from the same person. Each source's quote must independently meet the configured filters: TornExchange's net vote score is not treated as an upvote/downvote history, and missing activity or reputation is not borrowed from Weav3r. When required data is unavailable, the offer cannot qualify under that filter.
 
@@ -69,7 +71,7 @@ The current implementation uses these services:
 
 | Service      | Data or credential sent               | Purpose                                        | Trigger                                           |
 | ------------ | ------------------------------------- | ---------------------------------------------- | ------------------------------------------------- |
-| Torn API     | Trader ID and the user's Torn API key | Check a trader's live travel status            | User runs analysis with Active in Torn enabled    |
+| Torn API     | Trader ID and the user's Torn API key | Check travel status and preferred trader online status | User runs analysis with Active in Torn enabled or preferred traders configured |
 | Weav3r       | One inventory item ID per request   | Retrieve trader offers and marketplace ratings | Find Best Buyers for missing/expired items or item refresh |
 | Weav3r       | One preferred trader ID per request | Retrieve that trader's full buy pricelist      | Find Best Buyers for configured traders or pricelist refresh |
 | TornExchange | User-provided API key when enabled  | Retrieve its bulk listing data                 | Find Best Buyers when enabled, or manual refresh |
@@ -80,7 +82,7 @@ Non-secret settings are persisted in userscript-manager storage when available, 
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | Data Storage          | Non-secret settings are stored locally until cleared; API keys use userscript-manager storage or memory until reload; marketplace listings are held in page memory |
 | Data Sharing          | The named service owners receive request data: Torn API gets trader IDs and its key; Weav3r gets item IDs and preferred trader IDs; TornExchange gets its key |
-| Purpose of Use        | Other: check travel status, compare offers, and help the player prepare a trade                                                      |
+| Purpose of Use        | Other: check travel and preferred trader online status, compare offers, and help the player prepare a trade                          |
 | Key Storage & Sharing | Keys use userscript-manager storage or memory until reload and are sent in request URLs only to their named service; not shared with other users |
 | Key Access Level      | Use a Torn API key with Public access; TornExchange key requirements are set by that provider                                        |
 

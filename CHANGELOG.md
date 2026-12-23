@@ -1,4 +1,7 @@
-# Changelog
+---
+title: Changelog
+description: Release history for the Torn City Smart Trader userscript
+---
 
 All notable changes to the Torn City Smart Trader userscript are recorded here. Versions follow [Semantic Versioning](https://semver.org/) and match the `@version` header in [src/smart-trader.user.js](src/smart-trader.user.js).
 
@@ -8,6 +11,18 @@ All notable changes to the Torn City Smart Trader userscript are recorded here. 
 
 - Bypass the browser cache on the first Weav3r item lookup instead of repeating an expired response in the same search.
 - Show a limited number of outdated prices as explicitly unfiltered comparisons when an item has no fresh offers, and shorten stale-price details.
+
+## [5.13.0] - 2026-12-22
+
+### Added
+
+- Add a three-step quick start and actionable next-step guidance for validation, provider, rate-limit, and storage errors.
+- Share successful marketplace results across Torn tabs for five minutes and coordinate identical queued lookups with browser Web Locks.
+
+### Changed
+
+- Collapse optional buyer filters and secondary multi-item comparisons by default.
+- Separate the five-minute local cache lifetime from provider snapshot age. Weav3r snapshots up to 30 minutes old remain usable with a confirmation warning; older snapshots remain comparison-only.
 
 ## [5.12.1] - 2026-12-09
 

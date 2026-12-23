@@ -30,6 +30,7 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         getTornExchangeTraders,
         normalizeTrader,
         isFreshMarketplaceResult,
+        isUsableMarketplaceResult,
         getRowItemName,
         injectRowControls,
         selectAllVisibleItems,
@@ -64,6 +65,17 @@ test('settings explain unknown TornExchange reputation and the consolidation-onl
     assert.doesNotMatch(source, /vote_score (?:is mapped|&gt; 0 = 100%)/);
     assert.match(source, /boost applies only to the separate consolidation comparison/);
     assert.match(source, /tc-st-api-key-warning/);
+});
+
+test('the main panel gives a quick path and hides optional controls and recovery guidance', () => {
+    assert.match(source, /Quick start:/);
+    assert.match(source, /1\. Select items below/);
+    assert.match(source, /3\. Review a buyer, then click Start Trade/);
+    assert.match(source, /<details class="tc-st-optional-controls"/);
+    assert.match(source, /Buyer filters \(optional\)/);
+    assert.match(source, /Other buying options and comparisons/);
+    assert.match(source, /tc-st-results-guidance/);
+    assert.match(source, /Next: select one or more inventory items/);
 });
 
 test('API keys use userscript storage and never persist to page localStorage', () => {
@@ -133,6 +145,91 @@ test('legacy API keys use memory only when userscript storage is unavailable', (
     assert.equal(api.getConfig().teApiKey, 'legacy-te-secret');
 });
 
+test('a fresh marketplace result is shared and reused by another tab', async () => {
+    const shared = {};
+    const sourceTab = createHarness({}, {}, shared);
+    let sourceRequests = 0;
+    sourceTab.context.GM_xmlhttpRequest = (options) => {
+        sourceRequests += 1;
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify({
+                item_id: 42,
+                generated_at: Math.floor(Date.now() / 1000),
+                traders: []
+            })
+        });
+    };
+
+    await sourceTab.api.loadWeav3rForItem(42, 'Shared item', makeElement(), makeElement());
+
+    const otherTab = createHarness({}, {}, shared);
+    otherTab.api.selectedItems.set(42, { id: 42, name: 'Shared item', sellQty: 1 });
+    let otherRequests = 0;
+    otherTab.context.GM_xmlhttpRequest = () => {
+        otherRequests += 1;
+    };
+    const status = makeElement();
+    const elements = {
+        'tc-st-btn-run': makeElement(),
+        'tc-st-results-container': makeElement(),
+        'tc-st-results-status': status,
+        'tc-st-cards-deck': makeElement()
+    };
+    Object.assign(otherTab.context.document, {
+        getElementById(id) {
+            return elements[id] ?? null;
+        }
+    });
+
+    await otherTab.api.runBuyerAnalysis();
+
+    assert.equal(sourceRequests, 1);
+    assert.equal(otherRequests, 0);
+    assert.match(status.textContent, /reused 1 fresh Weav3r result/);
+});
+
+test('simultaneous tabs coordinate the same item lookup and make one request', async () => {
+    const shared = {};
+    const firstTab = createHarness({ tc_smart_trader_tc_active_only: 'false' }, {}, shared);
+    const secondTab = createHarness({ tc_smart_trader_tc_active_only: 'false' }, {}, shared);
+    const pendingOptions = [];
+    const makeAnalysisElements = () => ({
+        'tc-st-btn-run': makeElement(),
+        'tc-st-results-container': makeElement(),
+        'tc-st-results-status': makeElement(),
+        'tc-st-cards-deck': makeElement()
+    });
+    const firstElements = makeAnalysisElements();
+    const secondElements = makeAnalysisElements();
+    firstTab.context.document.getElementById = (id) => firstElements[id] ?? null;
+    secondTab.context.document.getElementById = (id) => secondElements[id] ?? null;
+    [firstTab, secondTab].forEach((tab) => {
+        tab.api.selectedItems.set(42, { id: 42, name: 'Shared item', sellQty: 1 });
+        tab.context.GM_xmlhttpRequest = (options) => {
+            pendingOptions.push(options);
+        };
+    });
+
+    const firstAnalysis = firstTab.api.runBuyerAnalysis();
+    const secondAnalysis = secondTab.api.runBuyerAnalysis();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(pendingOptions.length, 1);
+
+    pendingOptions[0].onload({
+        status: 200,
+        responseText: JSON.stringify({
+            item_id: 42,
+            generated_at: Math.floor(Date.now() / 1000),
+            traders: []
+        })
+    });
+    await Promise.all([firstAnalysis, secondAnalysis]);
+
+    assert.equal(pendingOptions.length, 1);
+    assert.ok(secondTab.api.weav3rResults.has(42) || firstTab.api.weav3rResults.has(42));
+});
+
 class FakeEvent {
     constructor(type, init = {}) {
         this.type = type;
@@ -155,8 +252,10 @@ class FakeTextControl {
 }
 
 function createHarness(storageEntries = {}, elements = {}, shared = {}) {
-    const storage = shared.storage ?? new Map(Object.entries(storageEntries));
-    const locks = shared.locks ?? createLocks();
+    if (!shared.storage) shared.storage = new Map(Object.entries(storageEntries));
+    if (!shared.locks) shared.locks = createLocks();
+    const storage = shared.storage;
+    const locks = shared.locks;
     const clipboardWrites = [];
     const document = {
         readyState: 'loading',
@@ -245,13 +344,17 @@ function createHarness(storageEntries = {}, elements = {}, shared = {}) {
 }
 
 function createLocks() {
-    let tail = Promise.resolve();
+    const tails = new Map();
     return {
         request(name, callback) {
+            const tail = tails.get(name) ?? Promise.resolve();
             const result = tail.then(callback);
-            tail = result.then(
-                () => undefined,
-                () => undefined
+            tails.set(
+                name,
+                result.then(
+                    () => undefined,
+                    () => undefined
+                )
             );
             return result;
         }
@@ -281,6 +384,14 @@ function makeElement() {
             this.children.unshift(child);
         }
     };
+}
+
+function getOtherOptions(cardsDeck) {
+    const otherOptions = cardsDeck.children.find((child) => child.className === 'tc-st-other-options');
+    assert.ok(otherOptions, 'optional comparisons should be grouped in a collapsible section');
+    assert.equal(otherOptions.tagName, 'DETAILS');
+    assert.equal(otherOptions.open, undefined);
+    return otherOptions;
 }
 
 test('row item name prefers the specific name element over the outer wrapper', () => {
@@ -634,7 +745,8 @@ test('per-item results include actionable cards for traders shown in partial-bas
         cardsDeck
     );
 
-    const tradeCards = cardsDeck.children.filter((child) => child.className === 'tc-st-trade-card');
+    const otherOptions = getOtherOptions(cardsDeck);
+    const tradeCards = otherOptions.children.filter((child) => child.className === 'tc-st-trade-card');
     assert.equal(tradeCards.length, 3);
     const profileIds = tradeCards.map((card) => {
         const tradeNumber = card.children[0].children[0].children[0];
@@ -681,8 +793,9 @@ test('partial baskets are limited, expandable, and trade only their covered item
         cardsDeck
     );
 
-    const card = cardsDeck.children.find((child) => child.className === 'tc-st-trade-card');
-    assert.equal(cardsDeck.children.filter((child) => child.className === 'tc-st-trade-card').length, 1);
+    const otherOptions = getOtherOptions(cardsDeck);
+    const card = otherOptions.children.find((child) => child.className === 'tc-st-trade-card');
+    assert.equal(otherOptions.children.filter((child) => child.className === 'tc-st-trade-card').length, 1);
     assert.ok(card.children.some((child) => child.textContent === 'Not included: Second item.'));
     const actions = card.children[0].children[1].children;
     assert.deepEqual(
@@ -691,8 +804,8 @@ test('partial baskets are limited, expandable, and trade only their covered item
     );
     assert.match(decodeURIComponent(actions[2].href), /userID=123&description=2x First item: \$100 each/);
     assert.doesNotMatch(decodeURIComponent(actions[2].href), /Second item/);
-    const more = cardsDeck.children.find((child) => child.textContent === 'Show more (2)');
-    const moreCards = cardsDeck.children[cardsDeck.children.indexOf(more) + 1];
+    const more = otherOptions.children.find((child) => child.textContent === 'Show more (2)');
+    const moreCards = otherOptions.children[otherOptions.children.indexOf(more) + 1];
     more.listeners.click();
     assert.equal(moreCards.children.length, 2);
     assert.equal(more.hidden, true);
@@ -748,12 +861,13 @@ test('per-item and consolidation sections show the configured number of cards wi
         cardsDeck
     );
 
-    const moreButtons = cardsDeck.children.filter((child) => child.className === 'tc-st-btn');
+    const otherOptions = getOtherOptions(cardsDeck);
+    const moreButtons = otherOptions.children.filter((child) => child.className === 'tc-st-btn');
     assert.deepEqual(
         moreButtons.map((button) => button.textContent),
         ['Show more (2)', 'Show more (2)']
     );
-    assert.equal(cardsDeck.children.filter((child) => child.className === 'tc-st-trade-card').length, 2);
+    assert.equal(otherOptions.children.filter((child) => child.className === 'tc-st-trade-card').length, 2);
 
     moreButtons[0].listeners.click();
 
@@ -1445,6 +1559,49 @@ test('a long-idle search bypasses HTTP cache on its single item request and reus
     assert.equal(requests.length, 1, 'fresh offers should be reused');
 });
 
+test('a recent provider snapshot remains usable and explains that its age should be confirmed', async () => {
+    const status = makeElement();
+    const deck = makeElement();
+    const { api, context } = createHarness(
+        { tc_smart_trader_tc_active_only: 'false' },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': status,
+            'tc-st-cards-deck': deck
+        }
+    );
+    const now = 1700000000000;
+    context.Date = { now: () => now };
+    api.selectedItems.set(42, { id: 42, name: 'Ecstasy', sellQty: 1 });
+    context.GM_xmlhttpRequest = (options) => {
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify({
+                item_id: 42,
+                generated_at: (now - 360000) / 1000,
+                total_count: 1,
+                traders: [
+                    {
+                        player_id: 123,
+                        player_name: 'Buyer',
+                        price: 100,
+                        rating: { upvotes: 20, downvotes: 0, total: 20 }
+                    }
+                ]
+            })
+        });
+    };
+
+    await api.runBuyerAnalysis();
+
+    assert.equal(api.getItemTraders(42, {}).traders.length, 1);
+    assert.ok(deck.children.some((child) => child.className === 'tc-st-trade-card'));
+    const details = deck.children.find((child) => child.tagName === 'DETAILS');
+    assert.ok(details.children.some((child) => /provider snapshot was generated 6m ago; confirm the final price/.test(child.textContent)));
+    assert.match(status.textContent, /1 eligible buyer/);
+});
+
 test('expired provider offers show a limited unfiltered comparison without a retry', async () => {
     const status = makeElement();
     const deck = makeElement();
@@ -1466,7 +1623,7 @@ test('expired provider offers show a limited unfiltered comparison without a ret
         options.onload({
             status: 200,
             responseText: JSON.stringify({
-                generated_at: (now - 900000) / 1000,
+                generated_at: (now - 1860000) / 1000,
                 total_count: 70,
                 traders: Array.from({ length: 70 }, (_, index) => ({
                     player_id: index + 1,
@@ -1492,14 +1649,14 @@ test('expired provider offers show a limited unfiltered comparison without a ret
     assert.equal(rows.length, 3);
     assert.equal(rows[0].children[0].textContent, 'Trader 70 [70]');
     assert.equal(rows[0].children[0].href, 'https://www.torn.com/profiles.php?XID=70');
-    assert.match(rows[0].children[1].textContent, /\$169 each \(weav3r, provider generated 15m ago\)/);
+    assert.match(rows[0].children[1].textContent, /\$169 each \(weav3r, provider generated 31m ago\)/);
     const details = deck.children.find((child) => child.tagName === 'DETAILS');
     assert.ok(details);
     assert.ok(!details.open);
     assert.match(details.children[0].textContent, /Marketplace details/);
     assert.ok(details.children.some((child) => child.textContent.includes('Stale/failed-refresh estimates')));
     assert.ok(details.children.some((child) => child.textContent.includes('67 more omitted')));
-    assert.ok(details.children.some((child) => child.textContent.includes('provider generated 15m ago')));
+    assert.ok(details.children.some((child) => child.textContent.includes('provider generated 31m ago')));
     assert.ok(details.children.some((child) => child.textContent.includes('Weav3r returned expired offers for 1 item(s)')));
     assert.equal(context.timers.size, 0, 'stale responses must not schedule background refreshes');
 });
@@ -1530,7 +1687,7 @@ test('multi-item searches limit stale comparisons per item even when another ite
             status: 200,
             responseText: JSON.stringify({
                 item_id: id,
-                generated_at: (now - (id === 42 ? 0 : 360000)) / 1000,
+                generated_at: (now - (id === 42 ? 0 : 1860000)) / 1000,
                 traders: [
                     { player_id: 1, player_name: 'Lower', price: 100, rating: { upvotes: 20, downvotes: 0 } },
                     { player_id: 2, player_name: 'Higher', price: 110, rating: { upvotes: 20, downvotes: 0 } }
@@ -1549,7 +1706,7 @@ test('multi-item searches limit stale comparisons per item even when another ite
     const staleRows = deck.children.filter(
         (child) =>
             child.children.some((entry) => entry.textContent === 'Higher [2]') &&
-            child.children.some((entry) => /provider generated 6m ago/.test(entry.textContent))
+            child.children.some((entry) => /provider generated 31m ago/.test(entry.textContent))
     );
     assert.equal(staleRows.length, 2);
     assert.equal(api.getItemTraders(43, {}).traders.length, 0);
@@ -1577,7 +1734,7 @@ test('the queue respects the rolling request cap and Stop Search after an expire
         requests += 1;
         options.onload({
             status: 200,
-            responseText: JSON.stringify({ generated_at: (now - 900000) / 1000, traders: [] })
+            responseText: JSON.stringify({ generated_at: (now - 1860000) / 1000, traders: [] })
         });
     };
 
@@ -2432,7 +2589,9 @@ test('five-minute freshness excludes expired and failed-refresh data but retains
     assert.equal(api.getItemTraders(42, {}).traders.length, 0);
     assert.equal(api.getItemTraders(42, {}).staleOffers.length, 1);
     assert.equal(api.isFreshMarketplaceResult({ ...success, timestamp: now + 1 }), false);
-    assert.equal(api.isFreshMarketplaceResult({ ...success, generatedAt: (now - 301000) / 1000 }), false);
+    assert.equal(api.isFreshMarketplaceResult({ ...success, generatedAt: (now - 360000) / 1000 }), true);
+    assert.equal(api.isUsableMarketplaceResult({ ...success, generatedAt: (now - 360000) / 1000 }), true);
+    assert.equal(api.isUsableMarketplaceResult({ ...success, generatedAt: (now - 1860000) / 1000 }), false);
     api.weav3rResults.set(42, success);
     context.GM_xmlhttpRequest = (options) => options.onload({ status: 503, responseText: '' });
     await api.loadWeav3rForItem(42, 'A', makeElement(), makeElement());
@@ -2624,9 +2783,10 @@ test('multi-item results retain basket, per-item and consolidation comparisons w
 
     assert.equal(deck.children[0].textContent, 'Full-basket buyers');
     assert.match(deck.children[1].textContent, /Showing 1 of 2/);
-    assert.ok(deck.children.some((child) => child.textContent.startsWith('Per-item alternatives')));
-    assert.ok(deck.children.some((child) => child.textContent === 'Optional consolidation comparison'));
-    assert.ok(deck.children.some((child) => child.textContent === 'Show more (1)'));
+    const otherOptions = getOtherOptions(deck);
+    assert.ok(otherOptions.children.some((child) => child.textContent.startsWith('Per-item alternatives')));
+    assert.ok(otherOptions.children.some((child) => child.textContent === 'Optional consolidation comparison'));
+    assert.ok([...deck.children, ...otherOptions.children].some((child) => child.textContent === 'Show more (1)'));
 });
 
 test('displayed recommendations expire without making marketplace requests', async () => {

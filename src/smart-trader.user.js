@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn City - Smart Trader
 // @namespace    https://torn.com/
-// @version      5.12.1
+// @version      5.13.0
 // @description  Compare marketplace offers and prepare item trade recommendations on Torn.
 // @author       MegaDongMan
 // @license      MIT
@@ -47,9 +47,11 @@
     const REQUEST_TIMEOUT_MS = 5000;
     const TE_BULK_CACHE_TTL_MS = 5 * 60 * 1000;
     const WEAV3R_CACHE_TTL_MS = 5 * 60 * 1000;
+    const MARKETPLACE_PROVIDER_MAX_AGE_MS = 30 * 60 * 1000;
     const WEAV3R_REQUEST_WINDOW_MS = 60 * 1000;
     const WEAV3R_REQUEST_LIMIT_PER_WINDOW = 10;
     const WEAV3R_REQUEST_STORAGE_KEY = `${STORAGE_PREFIX}weav3r_request_times`;
+    const SHARED_MARKETPLACE_CACHE_PREFIX = `${STORAGE_PREFIX}marketplace_cache_`;
     const PENDING_TRADE_NOTE_KEY = 'pendingTradeNote';
     const PENDING_TRADE_NOTE_TTL_MS = 10 * 60 * 1000;
     const MAX_TRADE_NOTE_LENGTH = 155;
@@ -355,7 +357,38 @@
 
     function reportStatus(message) {
         const statusElement = document.getElementById('tc-st-results-status');
-        if (statusElement) statusElement.textContent = message;
+        if (!statusElement) return;
+        statusElement.textContent = message;
+        const guidanceElement = document.getElementById('tc-st-results-guidance');
+        if (!guidanceElement) return;
+        const guidance = getStatusGuidance(message);
+        guidanceElement.textContent = guidance;
+        guidanceElement.hidden = !guidance;
+    }
+
+    function getStatusGuidance(message) {
+        if (/select at least one/i.test(message)) {
+            return 'Next: select one or more inventory items, then click Find Best Buyers.';
+        }
+        if (/api key|settings could not|storage permissions|storage is unavailable/i.test(message)) {
+            return 'Next: open API Keys & Settings, verify the required key and storage permissions, then try again.';
+        }
+        if (/HTTP 429|request cap|too many requests|rate-limit/i.test(message)) {
+            return 'Next: wait about one minute, keep this tab open, then try again.';
+        }
+        if (/network|timed out|HTTP 5\d\d|could not be started|lookup failed|analysis failed|request failed/i.test(message)) {
+            return 'Next: check your connection and provider status, wait briefly, then click Find Best Buyers again.';
+        }
+        if (/No eligible buyers|No buyers matched|no recommendations/i.test(message)) {
+            return 'Next: open Marketplace details, then try the optional filters or reload the missing provider data.';
+        }
+        if (/Analysis complete/i.test(message)) {
+            return 'Next: compare the visible buyers and click Start Trade when you are ready.';
+        }
+        if (/data expired|discarded|selection or settings changed/i.test(message)) {
+            return 'Next: click Find Best Buyers to rebuild the results with the current selection.';
+        }
+        return '';
     }
 
     function cancelActiveMarketplaceQueue() {
@@ -704,14 +737,134 @@
 
     function isFreshMarketplaceResult(result, lifetime = WEAV3R_CACHE_TTL_MS) {
         const age = Date.now() - result?.timestamp;
-        const generatedAge = result?.generatedAt > 0 ? Date.now() - result.generatedAt * 1000 : 0;
-        return result?.status === 'success' && age >= 0 && age < lifetime && generatedAge >= 0 && generatedAge < lifetime;
+        return result?.status === 'success' && age >= 0 && age < lifetime;
+    }
+
+    function isUsableMarketplaceResult(result, lifetime = WEAV3R_CACHE_TTL_MS) {
+        if (!isFreshMarketplaceResult(result, lifetime)) return false;
+        if (!(result?.generatedAt > 0)) return true;
+        const generatedAge = Date.now() - result.generatedAt * 1000;
+        return generatedAge >= 0 && generatedAge < MARKETPLACE_PROVIDER_MAX_AGE_MS;
     }
 
     function getFreshnessDeadline(result, lifetime = WEAV3R_CACHE_TTL_MS) {
-        if (!isFreshMarketplaceResult(result, lifetime)) return Infinity;
-        const generatedDeadline = result.generatedAt > 0 ? result.generatedAt * 1000 + lifetime : Infinity;
-        return Math.min(result.timestamp + lifetime, generatedDeadline);
+        if (!isUsableMarketplaceResult(result, lifetime)) return Infinity;
+        return result.timestamp + lifetime;
+    }
+
+    function getSharedMarketplaceCacheKey(type, id = 'all') {
+        return `${SHARED_MARKETPLACE_CACHE_PREFIX}${type}_${id}`;
+    }
+
+    function readSharedMarketplaceCache(key) {
+        try {
+            const rawValue = localStorage.getItem(key);
+            if (rawValue === null) return null;
+            const value = JSON.parse(rawValue);
+            return isRecord(value) ? value : null;
+        } catch {
+            console.warn('[Smart Trader] Shared marketplace cache could not be read; using this tab only.');
+            return null;
+        }
+    }
+
+    function writeSharedMarketplaceCache(key, value) {
+        try {
+            localStorage.setItem(key, JSON.stringify(value));
+        } catch {
+            console.warn('[Smart Trader] Shared marketplace cache could not be saved; using this tab only.');
+        }
+    }
+
+    function hydrateWeav3rItemCache(itemId) {
+        const cached = readSharedMarketplaceCache(getSharedMarketplaceCacheKey('weav3r_item', itemId));
+        if (!isFreshMarketplaceResult(cached) || !Array.isArray(cached.traders)) return null;
+        const traders = cached.traders.map((trader) => normalizeTrader(trader, 'weav3r'));
+        if (traders.some((trader) => !trader)) return null;
+        const restored = { ...cached, traders };
+        const existing = weav3rResults.get(itemId);
+        const existingSuccessful = getLastSuccessfulResult(existing);
+        if (
+            existing &&
+            (existing.timestamp >= cached.timestamp || existingSuccessful?.timestamp >= cached.timestamp)
+        ) {
+            return existing;
+        }
+        weav3rResults.set(itemId, restored);
+        return restored;
+    }
+
+    function hydrateWeav3rPricelistCache(traderId) {
+        const cached = readSharedMarketplaceCache(getSharedMarketplaceCacheKey('weav3r_pricelist', traderId));
+        if (!isFreshMarketplaceResult(cached) || !Array.isArray(cached.prices)) return null;
+        const prices = new Map(cached.prices);
+        if (
+            ![...prices.entries()].every(
+                ([storedItemId, quote]) =>
+                    toPositiveId(storedItemId) &&
+                    isRecord(quote) &&
+                    Number.isFinite(Number(quote.price)) &&
+                    Number(quote.price) > 0
+            )
+        ) {
+            return null;
+        }
+        const restored = { ...cached, prices };
+        const existing = preferredPricelists.get(traderId);
+        const existingSuccessful = getLastSuccessfulResult(existing);
+        if (
+            existing &&
+            (existing.timestamp >= restored.timestamp || existingSuccessful?.timestamp >= restored.timestamp)
+        ) {
+            return existing;
+        }
+        preferredPricelists.set(traderId, restored);
+        return restored;
+    }
+
+    function hydrateTornExchangeCache() {
+        const cached = readSharedMarketplaceCache(getSharedMarketplaceCacheKey('tornexchange'));
+        if (!isFreshMarketplaceResult(cached, TE_BULK_CACHE_TTL_MS) || !isRecord(cached.data)) return null;
+        const existingSuccessful = getLastSuccessfulResult(teBulkState);
+        if (
+            teBulkState.timestamp >= cached.timestamp ||
+            (existingSuccessful && existingSuccessful.timestamp >= cached.timestamp)
+        ) {
+            return teBulkState;
+        }
+        teBulkState = cached;
+        return cached;
+    }
+
+    function hydrateSharedMarketplaceCaches(items, config) {
+        items.forEach((item) => hydrateWeav3rItemCache(item.id));
+        config.preferredTraderIds.forEach((traderId) => hydrateWeav3rPricelistCache(traderId));
+        if (config.teEnabled) hydrateTornExchangeCache();
+    }
+
+    function persistWeav3rItemCache(itemId, result) {
+        if (isFreshMarketplaceResult(result)) {
+            writeSharedMarketplaceCache(getSharedMarketplaceCacheKey('weav3r_item', itemId), result);
+        }
+    }
+
+    function persistWeav3rPricelistCache(traderId, result) {
+        if (!isFreshMarketplaceResult(result) || !(result.prices instanceof Map)) return;
+        writeSharedMarketplaceCache(getSharedMarketplaceCacheKey('weav3r_pricelist', traderId), {
+            ...result,
+            prices: [...result.prices.entries()]
+        });
+    }
+
+    function persistTornExchangeCache(result) {
+        if (isFreshMarketplaceResult(result, TE_BULK_CACHE_TTL_MS)) {
+            writeSharedMarketplaceCache(getSharedMarketplaceCacheKey('tornexchange'), result);
+        }
+    }
+
+    async function withMarketplaceLookupLock(requestId, action) {
+        if (!navigator.locks?.request) return action();
+        return navigator.locks.request(`${SHARED_MARKETPLACE_CACHE_PREFIX}lookup_${requestId}`, action);
     }
 
     function scheduleAnalysisExpiry(deadline) {
@@ -745,7 +898,7 @@
 
     function getItemTraders(itemId, config) {
         const weav3rResult = weav3rResults.get(itemId);
-        const weav3rTraders = isFreshMarketplaceResult(weav3rResult) ? weav3rResult.traders : [];
+        const weav3rTraders = isUsableMarketplaceResult(weav3rResult) ? weav3rResult.traders : [];
         const tornExchangeTraders = [];
         const errors = [];
         const notes = [];
@@ -756,12 +909,16 @@
             errors.push('Weav3r offers have not been loaded for this item.');
         } else if (weav3rResult.status === 'error') {
             errors.push(`Weav3r: ${weav3rResult.error}`);
-        } else if (!isFreshMarketplaceResult(weav3rResult)) {
-            errors.push('Weav3r offers are outdated; the provider may not yet have newer data.');
+        } else if (!isUsableMarketplaceResult(weav3rResult)) {
+            errors.push('Weav3r offers are too old to recommend; the provider may not yet have newer data.');
         } else if (weav3rTraders.length === 0) {
             notes.push('Weav3r returned no offers for this item.');
+        } else if (weav3rResult.generatedAt > 0 && Date.now() - weav3rResult.generatedAt * 1000 >= WEAV3R_CACHE_TTL_MS) {
+            notes.push(
+                `Weav3r's provider snapshot was generated ${formatTimeAgo(weav3rResult.generatedAt)}; confirm the final price with the buyer.`
+            );
         }
-        if (previous && !isFreshMarketplaceResult(weav3rResult)) {
+        if (previous && !isUsableMarketplaceResult(weav3rResult)) {
             staleOffers.push(...previous.traders);
         }
         if (previous) {
@@ -783,7 +940,7 @@
                 errors.push('TornExchange is enabled, but no API key is configured.');
             } else if (teBulkState.status === 'error') {
                 errors.push(`TornExchange: ${teBulkState.error}`);
-            } else if (!isFreshMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS)) {
+            } else if (!isUsableMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS)) {
                 errors.push('TornExchange listings have not been loaded or have expired.');
             } else {
                 try {
@@ -794,7 +951,7 @@
                 }
             }
             const tePrevious = getLastSuccessfulResult(teBulkState);
-            if (tePrevious && !isFreshMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS)) {
+            if (tePrevious && !isUsableMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS)) {
                 try {
                     staleOffers.push(...getTornExchangeTraders(tePrevious.data, itemId));
                 } catch (error) {
@@ -1034,6 +1191,39 @@
                 padding: 1px 8px !important;
                 border-radius: 10px !important;
                 font-weight: bold !important;
+            }
+            .tc-st-quick-start {
+                display: flex !important;
+                flex-wrap: wrap !important;
+                gap: 4px 12px !important;
+                margin-top: 8px !important;
+                padding: 7px 9px !important;
+                border: 1px solid #4a4a4a !important;
+                border-radius: 3px !important;
+                background: #262626 !important;
+                color: #bbbbbb !important;
+                font-size: 11px !important;
+                line-height: 1.4 !important;
+            }
+            .tc-st-quick-start strong {
+                color: #ffffff !important;
+            }
+            .tc-st-optional-controls {
+                margin-top: 8px !important;
+                border-top: 1px solid #2f2f2f !important;
+                padding-top: 7px !important;
+            }
+            .tc-st-optional-controls > summary {
+                cursor: pointer !important;
+                color: #8bbcef !important;
+                font-size: 11px !important;
+                font-weight: bold !important;
+            }
+            .tc-st-optional-help {
+                margin: 6px 0 0 !important;
+                color: #999999 !important;
+                font-size: 10px !important;
+                line-height: 1.4 !important;
             }
             .tc-st-btn {
                 background: #333333 !important;
@@ -1291,6 +1481,15 @@
                 padding-top: 10px !important;
                 border-top: 1px solid #2f2f2f !important;
             }
+            #tc-st-results-guidance {
+                margin: -3px 0 9px !important;
+                padding: 6px 8px !important;
+                border-left: 3px solid #669c04 !important;
+                background: #262626 !important;
+                color: #d4d4d4 !important;
+                font-size: 11px !important;
+                line-height: 1.4 !important;
+            }
             .tc-st-trade-card {
                 background: #333333 !important;
                 border: 1px solid #252525 !important;
@@ -1317,6 +1516,16 @@
                 flex-wrap: wrap;
                 gap: 5px;
                 min-width: 0;
+            }
+            .tc-st-other-options {
+                margin-top: 10px !important;
+            }
+            .tc-st-other-options > summary {
+                cursor: pointer !important;
+                color: #8bbcef !important;
+                font-size: 12px !important;
+                font-weight: bold !important;
+                padding: 5px 0 !important;
             }
             .tc-st-card-actions {
                 display: flex;
@@ -1411,6 +1620,12 @@
                 .tc-st-actions {
                     width: 100% !important;
                 }
+                .tc-st-actions .tc-st-btn {
+                    flex: 1 1 auto !important;
+                }
+                .tc-st-quick-start {
+                    display: grid !important;
+                }
                 .tc-st-filters-bar {
                     grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)) !important;
                     gap: 8px !important;
@@ -1465,11 +1680,17 @@
                     <span class="tc-st-pill" id="tc-st-selected-counter">0 items selected</span>
                 </div>
                 <div class="tc-st-actions">
-                    <button type="button" class="tc-st-btn" id="tc-st-btn-settings" title="Open Settings (API Keys & Inactivity Window)" aria-expanded="false" aria-controls="tc-st-settings-box">⚙️ Settings</button>
+                    <button type="button" class="tc-st-btn" id="tc-st-btn-settings" title="Open API keys and optional provider settings" aria-expanded="false" aria-controls="tc-st-settings-box">⚙️ API Keys &amp; Settings</button>
                     <button type="button" class="tc-st-btn" id="tc-st-btn-sel-all">Select All Visible</button>
                     <button type="button" class="tc-st-btn" id="tc-st-btn-clear">Clear All</button>
                     <button type="button" class="tc-st-btn tc-st-btn-action" id="tc-st-btn-run">🚀 Find Best Buyers</button>
                 </div>
+            </div>
+            <div class="tc-st-quick-start" aria-label="Quick start">
+                <strong>Quick start:</strong>
+                <span>1. Select items below.</span>
+                <span>2. Click Find Best Buyers.</span>
+                <span>3. Review a buyer, then click Start Trade.</span>
             </div>
             <p id="tc-st-api-key-warning" role="status" aria-live="polite" hidden style="background:#4a1c1c; border:1px solid #7a2a2a; color:#e0a0a0; padding:6px 10px; border-radius:3px; margin:6px 0 0; font-size:11px; line-height:1.4;">
                 No Torn Public API key is set. Travel and preferred trader online status will be unknown, and Active in Torn may exclude traders.
@@ -1525,7 +1746,7 @@
                 <table aria-label="API key and data disclosure" style="width:100%; table-layout:fixed; border-collapse:collapse; margin-top:8px; font-size:11px; color:#ddd; line-height:1.4;">
                     <caption style="text-align:left; color:#ddd; font-weight:bold; padding:4px 0;">API key and data disclosure</caption>
                     <tbody>
-                        <tr><th scope="row" style="width:115px; text-align:left; vertical-align:top; padding:3px;">Data Storage</th><td style="padding:3px; overflow-wrap:anywhere;">Non-secret settings use userscript-manager storage or localStorage; API keys use userscript-manager storage or memory until reload; listings are held in page memory.</td></tr>
+                        <tr><th scope="row" style="width:115px; text-align:left; vertical-align:top; padding:3px;">Data Storage</th><td style="padding:3px; overflow-wrap:anywhere;">Non-secret settings use userscript-manager storage or localStorage; successful marketplace results use Torn-page localStorage and are shared across tabs for five minutes; API keys use userscript-manager storage or memory until reload.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Data Sharing</th><td style="padding:3px; overflow-wrap:anywhere;">Service owners: Torn API receives the Public key and trader IDs; Weav3r receives one item ID per item lookup and one preferred trader ID per pricelist lookup; TornExchange receives its key for a bulk lookup.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Purpose of Use</th><td style="padding:3px; overflow-wrap:anywhere;">Other: check trader travel and preferred trader online status, compare offers, and help prepare a player-initiated trade.</td></tr>
                         <tr><th scope="row" style="text-align:left; vertical-align:top; padding:3px;">Key Storage &amp; Sharing</th><td style="padding:3px; overflow-wrap:anywhere;">Keys use userscript-manager storage or memory until reload and are sent only to their named service; they are not shared with other users.</td></tr>
@@ -1540,7 +1761,10 @@
                 </p>
             </div>
 
-            <div class="tc-st-filters-bar">
+            <details class="tc-st-optional-controls" id="tc-st-advanced-filters">
+                <summary>Buyer filters (optional)</summary>
+                <p class="tc-st-optional-help">The saved defaults work for most users. Change these only when you want to broaden or narrow the result set.</p>
+                <div class="tc-st-filters-bar">
                 <!-- Price Rating -->
                 <div class="tc-st-filter-item">
                     <label for="rng-min-profit">
@@ -1636,10 +1860,12 @@
                     </label>
                     <div style="font-size:10px; color:#777777; margin-top:2px;">Active &lt; <span id="lbl-active-mins">120</span>m (In Torn)</div>
                 </div>
-            </div>
+                </div>
+            </details>
 
             <div id="tc-st-results-container">
                 <div id="tc-st-results-status" role="status" aria-live="polite" aria-atomic="true" style="font-size:12px; margin-bottom:8px; color:#79abdd; font-weight:bold;"></div>
+                <div id="tc-st-results-guidance" role="status" aria-live="polite" hidden></div>
                 <div id="tc-st-cards-deck"></div>
             </div>
         `;
@@ -2032,20 +2258,24 @@
         invalidateCurrentAnalysis();
 
         try {
-            const reservation = await startWeav3rRequest(() => fetchWeav3rTraders(itemId));
-            if (!reservation.request) {
-                statusElement.textContent = 'Smart Trader request cap reached. Wait before retrying.';
-                reportStatus(statusElement.textContent);
-                return;
-            }
-            statusElement.textContent = 'Loading Weav3r offers...';
-            reportStatus(`Loading Weav3r offers for ${itemName}. This click sends one item lookup request.`);
-            const result = await reservation.request;
-            const { traders } = result;
-            weav3rResults.set(itemId, { ...result, status: 'success', timestamp: Date.now() });
-            statusElement.textContent =
-                traders.length > 0 ? `${traders.length} Weav3r offer(s) loaded.` : 'Weav3r returned no offers for this item.';
-            reportStatus(`Weav3r lookup completed for ${itemName}.`);
+            await withMarketplaceLookupLock(requestId, async () => {
+                const reservation = await startWeav3rRequest(() => fetchWeav3rTraders(itemId));
+                if (!reservation.request) {
+                    statusElement.textContent = 'Smart Trader request cap reached. Wait before retrying.';
+                    reportStatus(statusElement.textContent);
+                    return;
+                }
+                statusElement.textContent = 'Loading Weav3r offers...';
+                reportStatus(`Loading Weav3r offers for ${itemName}. This click sends one item lookup request.`);
+                const result = await reservation.request;
+                const { traders } = result;
+                const storedResult = { ...result, status: 'success', timestamp: Date.now() };
+                weav3rResults.set(itemId, storedResult);
+                persistWeav3rItemCache(itemId, storedResult);
+                statusElement.textContent =
+                    traders.length > 0 ? `${traders.length} Weav3r offer(s) loaded.` : 'Weav3r returned no offers for this item.';
+                reportStatus(`Weav3r lookup completed for ${itemName}.`);
+            });
         } catch (error) {
             const previous = getLastSuccessfulResult(weav3rResults.get(itemId));
             weav3rResults.set(itemId, { status: 'error', traders: [], error: error.message, previous });
@@ -2092,7 +2322,7 @@
         statusElement.textContent = 'Loading TornExchange listings...';
         reportStatus('Loading TornExchange listings. This click sends one bulk request to TornExchange.');
 
-        const result = await fetchAndStoreTornExchangeListings(config);
+        const result = await fetchAndStoreTornExchangeListings(config, true);
         if (result.success) {
             statusElement.textContent = `${result.itemCount} item listing(s) loaded.`;
             reportStatus('TornExchange listings loaded. Find Best Buyers reuses these cached results until they expire.');
@@ -2103,41 +2333,52 @@
         button.disabled = false;
     }
 
-    async function fetchAndStoreTornExchangeListings(config) {
+    async function fetchAndStoreTornExchangeListings(config, forceRefresh = false) {
         const credentialRevision = teCredentialRevision;
-        const previous = getLastSuccessfulResult(teBulkState);
-        teBulkState = { status: 'loading', data: null, timestamp: 0, error: '', previous };
-        marketplaceRequestsInFlight.add('tornexchange');
-
-        try {
-            const listings = await fetchAllTornExchangeListings(config.teApiKey);
-            if (credentialRevision !== teCredentialRevision) {
-                throw new Error('The TornExchange key changed during the request. Load listings again.');
+        return withMarketplaceLookupLock('tornexchange', async () => {
+            if (!forceRefresh) {
+                const sharedResult = hydrateTornExchangeCache();
+                if (isFreshMarketplaceResult(sharedResult, TE_BULK_CACHE_TTL_MS)) {
+                    return { success: true, itemCount: Object.keys(sharedResult.data).length, fromCache: true };
+                }
             }
 
-            teBulkState = { status: 'success', data: listings, timestamp: Date.now(), error: '' };
-            const statusElement = document.getElementById('tc-st-te-status');
-            if (statusElement) statusElement.textContent = `${Object.keys(listings).length} item listing(s) loaded.`;
-            return { success: true, itemCount: Object.keys(listings).length };
-        } catch (error) {
-            const message = error instanceof Error ? error.message : 'Unknown error';
-            teBulkState = {
-                status: 'error',
-                data: null,
-                timestamp: 0,
-                error: message,
-                previous: credentialRevision === teCredentialRevision ? previous : undefined
-            };
-            const statusElement = document.getElementById('tc-st-te-status');
-            if (statusElement) statusElement.textContent = `TornExchange lookup failed: ${message}`;
-            console.warn('[Smart Trader] TornExchange lookup failed:', message);
-            return { success: false, error: message };
-        } finally {
-            marketplaceRequestsInFlight.delete('tornexchange');
-        }
+            const previous = getLastSuccessfulResult(teBulkState);
+            teBulkState = { status: 'loading', data: null, timestamp: 0, error: '', previous };
+            marketplaceRequestsInFlight.add('tornexchange');
+
+            try {
+                const listings = await fetchAllTornExchangeListings(config.teApiKey);
+                if (credentialRevision !== teCredentialRevision) {
+                    throw new Error('The TornExchange key changed during the request. Load listings again.');
+                }
+
+                teBulkState = { status: 'success', data: listings, timestamp: Date.now(), error: '' };
+                persistTornExchangeCache(teBulkState);
+                const statusElement = document.getElementById('tc-st-te-status');
+                if (statusElement) statusElement.textContent = `${Object.keys(listings).length} item listing(s) loaded.`;
+                return { success: true, itemCount: Object.keys(listings).length };
+            } catch (error) {
+                const message = error instanceof Error ? error.message : 'Unknown error';
+                teBulkState = {
+                    status: 'error',
+                    data: null,
+                    timestamp: 0,
+                    error: message,
+                    previous: credentialRevision === teCredentialRevision ? previous : undefined
+                };
+                const statusElement = document.getElementById('tc-st-te-status');
+                if (statusElement) statusElement.textContent = `TornExchange lookup failed: ${message}`;
+                console.warn('[Smart Trader] TornExchange lookup failed:', message);
+                return { success: false, error: message };
+            } finally {
+                marketplaceRequestsInFlight.delete('tornexchange');
+            }
+        });
     }
 
     async function acquireMarketplaceDataForAnalysis(items, config, statusElement) {
+        hydrateSharedMarketplaceCaches(items, config);
         const itemTasks = items
             .filter((item) => !isFreshMarketplaceResult(weav3rResults.get(item.id)))
             .map((item) => ({ type: 'item', item }));
@@ -2151,6 +2392,7 @@
         let loadedItemCount = 0;
         let staleItemCount = 0;
         let loadedPricelistCount = 0;
+        let sharedCacheCount = 0;
         let failedWeav3rCount = 0;
         let rateLimited = false;
         let tornExchangeMessage = '';
@@ -2170,22 +2412,39 @@
                 }
 
                 try {
-                    const reservation = await waitForWeav3rRequestSlot(queue, statusElement, () =>
-                        task.type === 'item' ? fetchWeav3rTraders(task.item.id) : fetchWeav3rPricelist(task.traderId)
-                    );
-                    if (!reservation) break;
-                    if (task.type === 'item') {
+                    const outcome = await withMarketplaceLookupLock(requestId, async () => {
+                        const sharedResult =
+                            task.type === 'item'
+                                ? hydrateWeav3rItemCache(task.item.id)
+                                : hydrateWeav3rPricelistCache(task.traderId);
+                        if (isFreshMarketplaceResult(sharedResult)) return { fromCache: true };
+
+                        const reservation = await waitForWeav3rRequestSlot(queue, statusElement, () =>
+                            task.type === 'item' ? fetchWeav3rTraders(task.item.id) : fetchWeav3rPricelist(task.traderId)
+                        );
+                        if (!reservation) return { cancelled: true };
                         const result = await reservation.request;
-                        const storedResult = { ...result, status: 'success', timestamp: Date.now() };
-                        weav3rResults.set(task.item.id, storedResult);
-                        if (isFreshMarketplaceResult(storedResult)) {
+                        if (task.type === 'item') {
+                            const storedResult = { ...result, status: 'success', timestamp: Date.now() };
+                            weav3rResults.set(task.item.id, storedResult);
+                            persistWeav3rItemCache(task.item.id, storedResult);
+                            return { usable: isUsableMarketplaceResult(storedResult), loadedItem: true };
+                        }
+                        const storedResult = { status: 'success', prices: result, timestamp: Date.now() };
+                        preferredPricelists.set(task.traderId, storedResult);
+                        persistWeav3rPricelistCache(task.traderId, storedResult);
+                        return { loadedPricelist: true };
+                    });
+                    if (outcome.cancelled) break;
+                    if (outcome.fromCache) {
+                        sharedCacheCount += 1;
+                    } else if (outcome.loadedItem) {
+                        if (outcome.usable) {
                             loadedItemCount += 1;
                         } else {
                             staleItemCount += 1;
                         }
                     } else {
-                        const prices = await reservation.request;
-                        preferredPricelists.set(task.traderId, { status: 'success', prices, timestamp: Date.now() });
                         loadedPricelistCount += 1;
                     }
                 } catch (error) {
@@ -2230,6 +2489,9 @@
             if (loadedPricelistCount > 0) summary.push(`loaded ${loadedPricelistCount} preferred pricelist(s)`);
             if (cachedItemCount + cachedPricelistCount > 0) {
                 summary.push(`reused ${cachedItemCount + cachedPricelistCount} fresh Weav3r result(s)`);
+            }
+            if (sharedCacheCount > 0) {
+                summary.push(`reused ${sharedCacheCount} result(s) loaded by another tab`);
             }
             if (failedWeav3rCount > 0) summary.push(`${failedWeav3rCount} Weav3r lookup(s) failed`);
             if (rateLimited) summary.push('Weav3r returned HTTP 429; remaining marketplace lookups were stopped');
@@ -2425,7 +2687,7 @@
                     result,
                     price: listingTrader.price,
                     source: 'listing',
-                    stale: !isFreshMarketplaceResult(result),
+                    stale: !isUsableMarketplaceResult(result),
                     quote: pricelistQuote
                 };
             return { item, result, price: 0, source: '' };
@@ -2481,16 +2743,20 @@
             button.textContent = 'Loading...';
         }
         try {
-            const reservation = await startWeav3rRequest(() => fetchWeav3rPricelist(traderId));
-            if (!reservation.request) {
-                reportStatus('Smart Trader request cap reached. Wait before retrying the pricelist lookup.');
-                return;
-            }
-            invalidateCurrentAnalysis('', true);
-            reportStatus(`Loading Weav3r pricelist for trader ${traderId}...`);
-            const prices = await reservation.request;
-            preferredPricelists.set(traderId, { status: 'success', prices, timestamp: Date.now() });
-            reportStatus(`Loaded ${prices.size} Weav3r pricelist entries for trader ${traderId}.`);
+            await withMarketplaceLookupLock(requestId, async () => {
+                const reservation = await startWeav3rRequest(() => fetchWeav3rPricelist(traderId));
+                if (!reservation.request) {
+                    reportStatus('Smart Trader request cap reached. Wait before retrying the pricelist lookup.');
+                    return;
+                }
+                invalidateCurrentAnalysis('', true);
+                reportStatus(`Loading Weav3r pricelist for trader ${traderId}...`);
+                const prices = await reservation.request;
+                const storedResult = { status: 'success', prices, timestamp: Date.now() };
+                preferredPricelists.set(traderId, storedResult);
+                persistWeav3rPricelistCache(traderId, storedResult);
+                reportStatus(`Loaded ${prices.size} Weav3r pricelist entries for trader ${traderId}.`);
+            });
         } catch (error) {
             const message = error instanceof Error ? error.message : 'Unknown error';
             const previous = getLastSuccessfulResult(preferredPricelists.get(traderId));
@@ -2900,39 +3166,48 @@
     function renderBuyerAlternatives(result, items, config, traderMap, cardsDeck, preferredStatuses = new Map()) {
         const { preferredTraderIds } = config;
         const displayedTrades = renderFullBasketBuyers(result, items, preferredTraderIds, config.buyersToShow, cardsDeck);
-        renderPreferredTraders(items, traderMap, preferredTraderIds, cardsDeck, displayedTrades, preferredStatuses);
-        if (items.length === 1) return;
+        if (items.length === 1) {
+            renderPreferredTraders(items, traderMap, preferredTraderIds, cardsDeck, displayedTrades, preferredStatuses);
+            return;
+        }
+        const otherOptions = document.createElement('details');
+        otherOptions.className = 'tc-st-other-options';
+        const otherOptionsSummary = document.createElement('summary');
+        otherOptionsSummary.textContent = 'Other buying options and comparisons';
+        otherOptions.appendChild(otherOptionsSummary);
+        cardsDeck.appendChild(otherOptions);
+        renderPreferredTraders(items, traderMap, preferredTraderIds, otherOptions, displayedTrades, preferredStatuses);
         if (result.partialBaskets.length > 0) {
-            appendAnalysisMessage(cardsDeck, 'Partial baskets (not full-basket recommendations)', true);
+            appendAnalysisMessage(otherOptions, 'Partial baskets (not full-basket recommendations)', true);
             appendAnalysisMessage(
-                cardsDeck,
+                otherOptions,
                 'These are alternative partial trades, not a combined plan; check for overlapping items before trading. Only listed items are included in each estimate.'
             );
             appendAnalysisMessage(
-                cardsDeck,
+                otherOptions,
                 'Other selected items have no eligible offer from that buyer in the loaded data. Refresh outdated offers or review your filters; see Marketplace details for source warnings.'
             );
-            renderLimitedTradeCards(result.partialBaskets, [], cardsDeck, preferredTraderIds, config.buyersToShow, 'best eligible', items);
+            renderLimitedTradeCards(result.partialBaskets, [], otherOptions, preferredTraderIds, config.buyersToShow, 'best eligible', items);
         }
-        appendAnalysisMessage(cardsDeck, `Per-item alternatives: ${formatMoney(result.perItemTotal)} base estimate`, true);
+        appendAnalysisMessage(otherOptions, `Per-item alternatives: ${formatMoney(result.perItemTotal)} base estimate`, true);
         renderLimitedTradeCards(
             result.perItemGrouped,
             result.perItemUnassigned,
-            cardsDeck,
+            otherOptions,
             preferredTraderIds,
             config.buyersToShow,
             'best eligible'
         );
-        appendAnalysisMessage(cardsDeck, 'Optional consolidation comparison', true);
+        appendAnalysisMessage(otherOptions, 'Optional consolidation comparison', true);
         const consolidatedTotal = result.grouped.reduce((total, trade) => total + trade.total, 0);
         appendAnalysisMessage(
-            cardsDeck,
+            otherOptions,
             `Configured cluster bonus: ${formatMoney(consolidatedTotal)}; ${formatMoney(Math.max(0, result.perItemTotal - consolidatedTotal))} less than the best loaded per-item assignments. The grouping bonus is not cash revenue.`
         );
         renderLimitedTradeCards(
             result.grouped,
             result.unassigned,
-            cardsDeck,
+            otherOptions,
             preferredTraderIds,
             config.buyersToShow,
             'price-filter benchmark'
@@ -3152,7 +3427,8 @@
                 itemData.errors.forEach((error) => sourceErrors.add(`${item.name}: ${error}`));
             });
 
-            const hasCurrentTornExchangeData = config.teEnabled && isFreshMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS);
+            const hasCurrentTornExchangeData =
+                config.teEnabled && isUsableMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS);
             const preferredStatuses = new Map();
             const preferredDeadline = Date.now() + TORN_STATUS_ANALYSIS_DEADLINE_MS;
             await Promise.all(
@@ -3163,20 +3439,22 @@
             );
             if (currentGeneration !== analysisGeneration) return;
             const hasMarketplaceData = items.some(
-                (item) => isFreshMarketplaceResult(weav3rResults.get(item.id)) || hasCurrentTornExchangeData
+                (item) => isUsableMarketplaceResult(weav3rResults.get(item.id)) || hasCurrentTornExchangeData
             );
             if (!hasMarketplaceData) {
                 const prompt = document.createElement('p');
                 prompt.style.cssText = 'font-size:12px; line-height:1.4; margin:0 0 8px;';
                 prompt.textContent =
-                    'Fresh marketplace offers are unavailable. The provider may not have newer data yet; trying again immediately may return the same prices.';
+                    'No usable marketplace offers are available. The provider may not have newer data yet; trying again immediately may return the same prices.';
                 cardsDeck.appendChild(prompt);
                 renderStaleComparisons(items, traderMap, cardsDeck, config.buyersToShow);
                 renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck, [], preferredStatuses);
                 renderMarketplaceEvidence(items, traderMap, cardsDeck, acquisition.message);
-                statusEl.textContent = acquisition.cancelled
-                    ? 'Search cancelled; analyzing data already loaded. No fresh offers are available.'
-                    : 'No fresh offers are available. Outdated prices were excluded; see Marketplace details.';
+                reportStatus(
+                    acquisition.cancelled
+                        ? 'Search cancelled; analyzing data already loaded. No usable offers are available.'
+                        : 'No usable offers are available. Very old prices were excluded; see Marketplace details.'
+                );
                 return;
             }
 
@@ -3227,10 +3505,10 @@
             if (result.statusErrors.length > 0) {
                 summary.push(`Some Torn status checks were unknown: ${result.statusErrors.slice(0, 3).join(' ')}`);
             }
-            statusEl.textContent = summary.join(' ');
+            reportStatus(summary.join(' '));
         } catch (error) {
             if (currentGeneration === analysisGeneration) {
-                statusEl.textContent = `Buyer analysis failed: ${error.message}`;
+                reportStatus(`Buyer analysis failed: ${error.message}`);
                 console.error('[Smart Trader] Buyer analysis failed:', error.message);
             }
         } finally {

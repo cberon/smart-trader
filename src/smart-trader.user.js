@@ -608,11 +608,11 @@
         }
     }
 
-    async function fetchWeav3rTraders(itemId, { nocache = false } = {}) {
+    async function fetchWeav3rTraders(itemId) {
         if (!toPositiveId(itemId)) throw new Error('Invalid item ID for Weav3r lookup.');
 
         const url = `https://weav3r.dev/api/marketplace/${itemId}/traders`;
-        const response = await httpGet(url, 'Weav3r', REQUEST_TIMEOUT_MS, null, { nocache });
+        const response = await httpGet(url, 'Weav3r', REQUEST_TIMEOUT_MS, null, { nocache: true });
         if (!Array.isArray(response.traders)) {
             throw new Error('Weav3r response did not include a traders list.');
         }
@@ -757,7 +757,7 @@
         } else if (weav3rResult.status === 'error') {
             errors.push(`Weav3r: ${weav3rResult.error}`);
         } else if (!isFreshMarketplaceResult(weav3rResult)) {
-            errors.push('Weav3r offers have expired; run Find Best Buyers to refresh them.');
+            errors.push('Weav3r offers are outdated; the provider may not yet have newer data.');
         } else if (weav3rTraders.length === 0) {
             notes.push('Weav3r returned no offers for this item.');
         }
@@ -1501,7 +1501,7 @@
                     <div>
                         <label for="tc-st-cfg-buyers-to-show" style="font-size:11px; color:#aaa; display:block; margin-bottom:3px;">Buyers to show</label>
                         <input type="number" id="tc-st-cfg-buyers-to-show" min="1" max="10" step="1" style="width:100%; box-sizing:border-box;" />
-                        <span style="font-size:11px; color:#aaa; display:block; margin-top:2px;">Initial results: 1-10, default 3. Show more reveals the rest without a new search.</span>
+                        <span style="font-size:11px; color:#aaa; display:block; margin-top:2px;">1-10, default 3. Limits outdated comparisons per item and initial fresh results; Show more reveals other fresh buyers without a new search.</span>
                         <span id="tc-st-buyers-to-show-error" role="status" aria-live="polite" style="color:#ffadad; font-size:11px;"></span>
                     </div>
                     <div style="display:flex; flex-direction:column; justify-content:flex-end;">
@@ -2165,15 +2165,13 @@
                 if (statusElement) {
                     statusElement.textContent =
                         task.type === 'item'
-                            ? `${task.retry ? 'Retrying expired' : 'Loading'} Weav3r offers for ${task.item.name} (${index + 1}/${tasks.length}). Click Stop Search to stop after this request.`
+                            ? `Loading Weav3r offers for ${task.item.name} (${index + 1}/${tasks.length}). Click Stop Search to stop after this request.`
                             : `Loading Weav3r pricelist for trader ${task.traderId} (${index + 1}/${tasks.length}). Click Stop Search to stop after this request.`;
                 }
 
                 try {
                     const reservation = await waitForWeav3rRequestSlot(queue, statusElement, () =>
-                        task.type === 'item'
-                            ? fetchWeav3rTraders(task.item.id, { nocache: Boolean(task.retry) })
-                            : fetchWeav3rPricelist(task.traderId)
+                        task.type === 'item' ? fetchWeav3rTraders(task.item.id) : fetchWeav3rPricelist(task.traderId)
                     );
                     if (!reservation) break;
                     if (task.type === 'item') {
@@ -2182,8 +2180,6 @@
                         weav3rResults.set(task.item.id, storedResult);
                         if (isFreshMarketplaceResult(storedResult)) {
                             loadedItemCount += 1;
-                        } else if (!task.retry && !queue.cancelled) {
-                            tasks.splice(index + 1, 0, { ...task, retry: true });
                         } else {
                             staleItemCount += 1;
                         }
@@ -2856,13 +2852,48 @@
                 );
             }
             if (data.staleOffers.length > 0) {
+                const offers = [...data.staleOffers].sort(compareTraderOffers);
                 appendAnalysisMessage(
                     cardsDeck,
-                    `Stale/failed-refresh estimates, excluded from recommendations for ${item.name}: ${data.staleOffers
+                    `Stale/failed-refresh estimates, excluded from recommendations for ${item.name}: ${offers
+                        .slice(0, 3)
                         .map((offer) => `${getTraderName(offer)} (${offer.source}): ${formatMoney(offer.price)} each`)
-                        .join('; ')}.`
+                        .join('; ')}.${offers.length > 3 ? ` ${offers.length - 3} more omitted.` : ''}`
                 );
             }
+        });
+    }
+
+    function renderStaleComparisons(items, traderMap, cardsDeck, buyersToShow) {
+        items.forEach((item) => {
+            const data = traderMap[item.id];
+            if (data.traders.length > 0) return;
+            const offers = [...data.staleOffers].sort(compareTraderOffers).slice(0, buyersToShow);
+            if (offers.length === 0) return;
+
+            appendAnalysisMessage(cardsDeck, `${item.name}: outdated prices for comparison only`, true);
+            appendAnalysisMessage(
+                cardsDeck,
+                'Not recommendations: prices, activity and reputation may have changed and filters have not been checked. Verify with the trader.'
+            );
+            offers.forEach((offer) => {
+                const row = document.createElement('p');
+                row.style.cssText = 'font-size:12px; line-height:1.4; overflow-wrap:anywhere; margin:4px 0;';
+                const traderId = getTraderId(offer);
+                const name = document.createElement(traderId ? 'a' : 'span');
+                name.textContent = traderId ? `${getTraderName(offer)} [${traderId}]` : getTraderName(offer);
+                if (traderId) {
+                    name.href = `https://www.torn.com/profiles.php?XID=${traderId}`;
+                    name.target = '_blank';
+                    name.rel = 'noopener noreferrer';
+                    name.className = 'tc-st-trader-link';
+                }
+                const timestamp = offer.source === 'tornexchange' ? data.teReceivedAt / 1000 : data.generatedAt || data.receivedAt / 1000;
+                const ageLabel = offer.source === 'tornexchange' || !data.generatedAt ? 'received' : 'provider generated';
+                const age = timestamp > Date.now() / 1000 ? 'unknown' : formatTimeAgo(timestamp);
+                row.append(name, document.createTextNode(`: ${formatMoney(offer.price)} each (${offer.source}, ${ageLabel} ${age}).`));
+                cardsDeck.appendChild(row);
+            });
         });
     }
 
@@ -3138,8 +3169,9 @@
                 const prompt = document.createElement('p');
                 prompt.style.cssText = 'font-size:12px; line-height:1.4; margin:0 0 8px;';
                 prompt.textContent =
-                    'Fresh marketplace offers are unavailable. Try Find Best Buyers again shortly. Preferred-trader prices below are comparisons only.';
+                    'Fresh marketplace offers are unavailable. The provider may not have newer data yet; trying again immediately may return the same prices.';
                 cardsDeck.appendChild(prompt);
+                renderStaleComparisons(items, traderMap, cardsDeck, config.buyersToShow);
                 renderPreferredTraders(items, traderMap, config.preferredTraderIds, cardsDeck, [], preferredStatuses);
                 renderMarketplaceEvidence(items, traderMap, cardsDeck, acquisition.message);
                 statusEl.textContent = acquisition.cancelled
@@ -3160,6 +3192,7 @@
             if (currentGeneration !== analysisGeneration) return;
 
             renderBuyerAlternatives(result, items, config, traderMap, cardsDeck, preferredStatuses);
+            renderStaleComparisons(items, traderMap, cardsDeck, config.buyersToShow);
             renderMarketplaceEvidence(items, traderMap, cardsDeck, acquisition.message);
             if (result.grouped.length === 0) {
                 const emptyMessage = document.createElement('p');

@@ -1394,7 +1394,7 @@ test('Find Best Buyers loads missing item offers, preferred pricelists, and enab
     assert.match(status.textContent, /Reused fresh TornExchange listings/);
 });
 
-test('a long-idle search retries an already-expired provider response once and reuses fresh preferred prices', async () => {
+test('a long-idle search bypasses HTTP cache on its single item request and reuses fresh preferred prices', async () => {
     const status = makeElement();
     const deck = makeElement();
     const { api, context } = createHarness(
@@ -1420,13 +1420,12 @@ test('a long-idle search retries an already-expired provider response once and r
     const requests = [];
     context.GM_xmlhttpRequest = (options) => {
         requests.push(options);
-        if (requests.length === 2) assert.match(status.textContent, /Retrying expired Weav3r offers for Cough Syrup/);
         options.onload({
             status: 200,
             responseText: JSON.stringify({
                 item_id: 42,
                 total_count: 1,
-                generated_at: (now - (requests.length === 1 ? 900000 : 0)) / 1000,
+                generated_at: now / 1000,
                 traders: [quote]
             })
         });
@@ -1434,21 +1433,19 @@ test('a long-idle search retries an already-expired provider response once and r
 
     await api.runBuyerAnalysis();
 
-    assert.equal(requests.length, 2);
-    assert.equal(requests[0].url, requests[1].url);
-    assert.equal(requests[0].nocache, false);
-    assert.equal(requests[1].nocache, true);
-    assert.equal(JSON.parse(context.localStorage.getItem('tc_smart_trader_weav3r_request_times')).length, 2);
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].nocache, true);
+    assert.equal(JSON.parse(context.localStorage.getItem('tc_smart_trader_weav3r_request_times')).length, 1);
     assert.equal(api.getItemTraders(42, {}).traders.length, 1);
     assert.ok(deck.children.some((child) => child.className === 'tc-st-trade-card'));
     assert.match(status.textContent, /Analysis complete/);
     assert.match(status.textContent, /reused 3 fresh Weav3r/);
 
     await api.runBuyerAnalysis();
-    assert.equal(requests.length, 2, 'fresh retried offers should be reused');
+    assert.equal(requests.length, 1, 'fresh offers should be reused');
 });
 
-test('persistently expired provider offers stop after one retry and keep verbose evidence collapsed', async () => {
+test('expired provider offers show a limited unfiltered comparison without a retry', async () => {
     const status = makeElement();
     const deck = makeElement();
     const { api, context } = createHarness(
@@ -1471,33 +1468,95 @@ test('persistently expired provider offers stop after one retry and keep verbose
             responseText: JSON.stringify({
                 generated_at: (now - 900000) / 1000,
                 total_count: 70,
-                traders: Array.from({ length: 70 }, (_, index) => ({ player_id: index + 1, price: 100 }))
+                traders: Array.from({ length: 70 }, (_, index) => ({
+                    player_id: index + 1,
+                    player_name: `Trader ${index + 1}`,
+                    price: 100 + index
+                }))
             })
         });
     };
 
     await api.runBuyerAnalysis();
 
-    assert.equal(requests, 2);
+    assert.equal(requests, 1);
     assert.equal(api.getItemTraders(42, {}).traders.length, 0);
     assert.equal(
         deck.children.some((child) => child.className === 'tc-st-trade-card'),
         false
     );
     assert.ok(status.textContent.length < 180);
-    assert.match(deck.children[0].textContent, /Try Find Best Buyers again shortly/);
-    assert.ok(deck.children.map((child) => child.textContent).join(' ').length < 400);
+    assert.match(deck.children[0].textContent, /trying again immediately may return the same prices/);
+    assert.ok(deck.children.some((child) => /filters have not been checked/.test(child.textContent)));
+    const rows = deck.children.filter((child) => child.children.some((entry) => entry.tagName === 'A'));
+    assert.equal(rows.length, 3);
+    assert.equal(rows[0].children[0].textContent, 'Trader 70 [70]');
+    assert.equal(rows[0].children[0].href, 'https://www.torn.com/profiles.php?XID=70');
+    assert.match(rows[0].children[1].textContent, /\$169 each \(weav3r, provider generated 15m ago\)/);
     const details = deck.children.find((child) => child.tagName === 'DETAILS');
     assert.ok(details);
     assert.ok(!details.open);
     assert.match(details.children[0].textContent, /Marketplace details/);
     assert.ok(details.children.some((child) => child.textContent.includes('Stale/failed-refresh estimates')));
+    assert.ok(details.children.some((child) => child.textContent.includes('67 more omitted')));
     assert.ok(details.children.some((child) => child.textContent.includes('provider generated 15m ago')));
     assert.ok(details.children.some((child) => child.textContent.includes('Weav3r returned expired offers for 1 item(s)')));
     assert.equal(context.timers.size, 0, 'stale responses must not schedule background refreshes');
 });
 
-test('the stale-offer retry respects the rolling request cap and Stop Search', async () => {
+test('multi-item searches limit stale comparisons per item even when another item has fresh offers', async () => {
+    const deck = makeElement();
+    const { api, context } = createHarness(
+        { tc_smart_trader_tc_active_only: 'false', tc_smart_trader_tc_buyers_to_show: '1' },
+        {
+            'tc-st-btn-run': makeElement(),
+            'tc-st-results-container': makeElement(),
+            'tc-st-results-status': makeElement(),
+            'tc-st-cards-deck': deck
+        }
+    );
+    const now = 1700000000000;
+    context.Date = { now: () => now };
+    for (const [id, name] of [
+        [42, 'Fresh'],
+        [43, 'Stale A'],
+        [44, 'Stale B']
+    ]) {
+        api.selectedItems.set(id, { id, name, sellQty: 1 });
+    }
+    context.GM_xmlhttpRequest = (options) => {
+        const id = Number(options.url.match(/marketplace\/(\d+)\/traders/)[1]);
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify({
+                item_id: id,
+                generated_at: (now - (id === 42 ? 0 : 360000)) / 1000,
+                traders: [
+                    { player_id: 1, player_name: 'Lower', price: 100, rating: { upvotes: 20, downvotes: 0 } },
+                    { player_id: 2, player_name: 'Higher', price: 110, rating: { upvotes: 20, downvotes: 0 } }
+                ]
+            })
+        });
+    };
+
+    await api.runBuyerAnalysis();
+
+    const headings = deck.children.filter((child) => child.textContent.includes('outdated prices for comparison only'));
+    assert.deepEqual(
+        headings.map((child) => child.textContent),
+        ['Stale A: outdated prices for comparison only', 'Stale B: outdated prices for comparison only']
+    );
+    const staleRows = deck.children.filter(
+        (child) =>
+            child.children.some((entry) => entry.textContent === 'Higher [2]') &&
+            child.children.some((entry) => /provider generated 6m ago/.test(entry.textContent))
+    );
+    assert.equal(staleRows.length, 2);
+    assert.equal(api.getItemTraders(43, {}).traders.length, 0);
+    assert.equal(api.getItemTraders(44, {}).traders.length, 0);
+});
+
+test('the queue respects the rolling request cap and Stop Search after an expired response', async () => {
     const status = makeElement();
     const { api, context } = createHarness(
         { tc_smart_trader_tc_active_only: 'false' },
@@ -1512,6 +1571,7 @@ test('the stale-offer retry respects the rolling request cap and Stop Search', a
     context.Date = { now: () => now };
     context.localStorage.setItem('tc_smart_trader_weav3r_request_times', JSON.stringify(Array(9).fill(now)));
     api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
+    api.selectedItems.set(43, { id: 43, name: 'B', sellQty: 1 });
     let requests = 0;
     context.GM_xmlhttpRequest = (options) => {
         requests += 1;
@@ -1533,7 +1593,7 @@ test('the stale-offer retry respects the rolling request cap and Stop Search', a
     assert.equal(context.timers.size, 0);
 });
 
-test('a failed stale-offer retry preserves stale evidence and stops on HTTP 429', async () => {
+test('a failed refresh preserves stale evidence and stops on HTTP 429', async () => {
     for (const responseStatus of [503, 429]) {
         const status = makeElement();
         const { api, context } = createHarness(
@@ -1546,23 +1606,24 @@ test('a failed stale-offer retry preserves stale evidence and stops on HTTP 429'
             }
         );
         api.selectedItems.set(42, { id: 42, name: 'A', sellQty: 1 });
-        if (responseStatus === 429) api.selectedItems.set(43, { id: 43, name: 'B', sellQty: 1 });
+        api.selectedItems.set(43, { id: 43, name: 'B', sellQty: 1 });
+        api.weav3rResults.set(42, {
+            status: 'success',
+            timestamp: Date.now() - 900000,
+            traders: [{ player_id: 123, price: 100, source: 'weav3r' }]
+        });
         const requests = [];
         context.GM_xmlhttpRequest = (options) => {
             requests.push(options.url);
             options.onload({
-                status: requests.length === 1 ? 200 : responseStatus,
-                responseText: JSON.stringify({
-                    generated_at: Math.floor(Date.now() / 1000) - 900,
-                    traders: [{ player_id: 123, price: 100 }]
-                })
+                status: requests.length === 1 ? responseStatus : 200,
+                responseText: JSON.stringify({ traders: [] })
             });
         };
 
         await api.runBuyerAnalysis();
 
-        assert.equal(requests.length, 2);
-        assert.equal(requests[0], requests[1]);
+        assert.equal(requests.length, responseStatus === 429 ? 1 : 2);
         const data = api.getItemTraders(42, {});
         assert.equal(data.traders.length, 0);
         assert.equal(data.staleOffers.length, 1);

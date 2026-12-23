@@ -12,6 +12,17 @@ All notable changes to the Torn City Smart Trader userscript are recorded here. 
 - Bypass the browser cache on the first Weav3r item lookup instead of repeating an expired response in the same search.
 - Show a limited number of outdated prices as explicitly unfiltered comparisons when an item has no fresh offers, and shorten stale-price details.
 
+## [5.14.0] - 2026-12-22
+
+### Added
+
+- Add an **Advanced tools & diagnostics** section with scoped refresh, cache-clear, retry, and sanitized diagnostic-copy actions.
+- Show a contextual **Retry this item** action only for selected items without a usable marketplace result.
+
+### Changed
+
+- Remove the routine per-row **Load Weav3r** control; **Find Best Buyers** now owns the normal missing and expired data refresh workflow.
+
 ## [5.13.0] - 2026-12-22
 
 ### Added

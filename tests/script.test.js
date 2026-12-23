@@ -31,12 +31,17 @@ const testHook = `    globalThis.__smartTraderTestApi = {
         normalizeTrader,
         isFreshMarketplaceResult,
         isUsableMarketplaceResult,
+        clearSelectedMarketplaceCache,
+        clearAllMarketplaceCache,
+        buildMarketplaceDiagnostics,
+        copyMarketplaceDiagnostics,
         getRowItemName,
         injectRowControls,
         selectAllVisibleItems,
         init,
         renderPreferredTraders,
         renderBuyerAlternatives,
+        renderMarketplaceEvidence,
         runBuyerAnalysis,
         handleBuyerAnalysisAction,
         acquireMarketplaceDataForAnalysis,
@@ -76,6 +81,11 @@ test('the main panel gives a quick path and hides optional controls and recovery
     assert.match(source, /Other buying options and comparisons/);
     assert.match(source, /tc-st-results-guidance/);
     assert.match(source, /Next: select one or more inventory items/);
+    assert.match(source, /Advanced tools &amp; diagnostics/);
+    assert.match(source, /Retry failed selected items/);
+    assert.match(source, /Clear all marketplace cache/);
+    assert.match(source, /Copy diagnostics/);
+    assert.doesNotMatch(source, /lookupButton\.textContent = 'Load Weav3r'/);
 });
 
 test('API keys use userscript storage and never persist to page localStorage', () => {
@@ -230,6 +240,132 @@ test('simultaneous tabs coordinate the same item lookup and make one request', a
     assert.ok(secondTab.api.weav3rResults.has(42) || firstTab.api.weav3rResults.has(42));
 });
 
+test('inventory rows expose selection controls without a routine marketplace lookup button', () => {
+    const { api, context } = createHarness();
+    const content = {
+        insertAdjacentElement(position, element) {
+            this.control = element;
+        }
+    };
+    const row = {
+        textContent: 'Test item',
+        closest: () => null,
+        getAttribute: (name) => (name === 'data-item' ? '42' : null),
+        querySelector(selector) {
+            if (selector === '.tc-item-row-ctrl') return content.control;
+            if (selector === '.name') return { textContent: 'Test item' };
+            if (selector === ':scope > .cont-wrap') return content;
+            return null;
+        }
+    };
+    context.document.querySelectorAll = () => [row];
+
+    api.injectRowControls();
+
+    assert.deepEqual(
+        content.control.children.filter((child) => child.tagName === 'BUTTON').map((button) => button.textContent),
+        ['MAX']
+    );
+});
+
+test('marketplace cache clearing is scoped and preserves settings and rate-limit history', () => {
+    const sharedEntries = {
+        tc_smart_trader_marketplace_cache_weav3r_item_42: '{"status":"success"}',
+        tc_smart_trader_marketplace_cache_weav3r_item_43: '{"status":"success"}',
+        tc_smart_trader_marketplace_cache_weav3r_pricelist_123: '{"status":"success","prices":[]}',
+        tc_smart_trader_marketplace_cache_tornexchange_all: '{"status":"success"}',
+        tc_smart_trader_weav3r_request_times: '[1,2,3]',
+        tc_smart_trader_tc_min_p_pct: '90'
+    };
+    const { api, context } = createHarness(sharedEntries);
+    api.selectedItems.set(42, { id: 42, name: 'Selected', sellQty: 1 });
+    api.weav3rResults.set(42, { status: 'success', timestamp: Date.now(), traders: [] });
+    api.weav3rResults.set(43, { status: 'success', timestamp: Date.now(), traders: [] });
+
+    assert.equal(api.clearSelectedMarketplaceCache(), 1);
+    assert.equal(context.localStorage.getItem('tc_smart_trader_marketplace_cache_weav3r_item_42'), null);
+    assert.notEqual(context.localStorage.getItem('tc_smart_trader_marketplace_cache_weav3r_item_43'), null);
+
+    const clearedCount = api.clearAllMarketplaceCache();
+
+    assert.equal(clearedCount, 3);
+    assert.equal(context.localStorage.getItem('tc_smart_trader_marketplace_cache_weav3r_item_43'), null);
+    assert.equal(context.localStorage.getItem('tc_smart_trader_marketplace_cache_weav3r_pricelist_123'), null);
+    assert.equal(context.localStorage.getItem('tc_smart_trader_marketplace_cache_tornexchange_all'), null);
+    assert.equal(context.localStorage.getItem('tc_smart_trader_weav3r_request_times'), '[1,2,3]');
+    assert.equal(context.localStorage.getItem('tc_smart_trader_tc_min_p_pct'), '90');
+});
+
+test('diagnostics include cache state without credentials or request URLs', async () => {
+    const { api, context } = createHarness();
+    const userscriptStorage = configureUserscriptStorage(context, {
+        tc_torn_api_key: '1234567890abcdef',
+        tc_te_api_key: 'te-secret-token'
+    });
+    const secret = '1234567890abcdef';
+    api.selectedItems.set(42, { id: 42, name: 'Secret item', sellQty: 2 });
+    api.weav3rResults.set(42, {
+        status: 'error',
+        error: `Provider failed at https://example.test/data?key=${secret}&token=hidden`
+    });
+    context.localStorage.setItem('tc_smart_trader_weav3r_request_times', JSON.stringify([Date.now()]));
+
+    const diagnostics = api.buildMarketplaceDiagnostics();
+    await api.copyMarketplaceDiagnostics();
+
+    const json = JSON.stringify(diagnostics);
+    assert.equal(json.includes(secret), false);
+    assert.equal(json.includes('te-secret-token'), false);
+    assert.equal(json.includes('https://example.test'), false);
+    assert.match(json, /\[url removed\]/);
+    assert.equal(context.clipboardWrites.length, 1);
+    assert.equal(context.clipboardWrites[0].includes(secret), false);
+    assert.equal(userscriptStorage.get('tc_torn_api_key'), secret);
+});
+
+test('marketplace details show retry controls only for unusable item results', () => {
+    const { api } = createHarness();
+    const item = { id: 42, name: 'Failed item', sellQty: 1 };
+    const failedContainer = makeElement();
+    api.weav3rResults.set(42, { status: 'error', error: 'HTTP 503' });
+    api.renderMarketplaceEvidence(
+        [item],
+        {
+            42: {
+                receivedAt: undefined,
+                generatedAt: undefined,
+                errors: ['Weav3r: HTTP 503'],
+                notes: [],
+                staleOffers: []
+            }
+        },
+        failedContainer
+    );
+    const details = failedContainer.children[0];
+    assert.ok(details.children.some((child) => child.children.some((entry) => entry.textContent === 'Retry this item')));
+
+    const freshContainer = makeElement();
+    api.weav3rResults.set(42, { status: 'success', timestamp: Date.now(), traders: [] });
+    api.renderMarketplaceEvidence(
+        [item],
+        {
+            42: {
+                receivedAt: Date.now(),
+                generatedAt: Math.floor(Date.now() / 1000),
+                errors: [],
+                notes: ['Weav3r returned no offers for this item.'],
+                staleOffers: []
+            }
+        },
+        freshContainer
+    );
+    const freshDetails = freshContainer.children[0];
+    assert.equal(
+        freshDetails.children.some((child) => child.children.some((entry) => entry.textContent === 'Retry this item')),
+        false
+    );
+});
+
 class FakeEvent {
     constructor(type, init = {}) {
         this.type = type;
@@ -308,6 +444,12 @@ function createHarness(storageEntries = {}, elements = {}, shared = {}) {
         },
         document,
         localStorage: {
+            get length() {
+                return storage.size;
+            },
+            key(index) {
+                return [...storage.keys()][index] ?? null;
+            },
             getItem(key) {
                 return storage.get(key) ?? null;
             },

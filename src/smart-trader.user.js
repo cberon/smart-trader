@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Torn City - Smart Trader
 // @namespace    https://torn.com/
-// @version      5.13.0
+// @version      5.14.0
 // @description  Compare marketplace offers and prepare item trade recommendations on Torn.
 // @author       MegaDongMan
 // @license      MIT
@@ -862,6 +862,181 @@
         }
     }
 
+    function removeSharedMarketplaceCache(key) {
+        try {
+            localStorage.removeItem(key);
+            return true;
+        } catch {
+            console.warn('[Smart Trader] Shared marketplace cache could not be cleared; current-tab data will still be cleared.');
+            return false;
+        }
+    }
+
+    function getSelectedItemIds() {
+        return [...new Set([...selectedItems.values()].map((item) => item.id))];
+    }
+
+    function clearSelectedMarketplaceCache() {
+        const itemIds = getSelectedItemIds();
+        itemIds.forEach((itemId) => {
+            removeSharedMarketplaceCache(getSharedMarketplaceCacheKey('weav3r_item', itemId));
+            weav3rResults.delete(itemId);
+        });
+        invalidateCurrentAnalysis();
+        return itemIds.length;
+    }
+
+    function clearAllMarketplaceCache() {
+        const cacheKeys = [];
+        try {
+            for (let index = 0; index < localStorage.length; index += 1) {
+                const key = localStorage.key(index);
+                if (key?.startsWith(SHARED_MARKETPLACE_CACHE_PREFIX)) cacheKeys.push(key);
+            }
+        } catch {
+            console.warn('[Smart Trader] Marketplace cache keys could not be listed; known current-tab entries will be cleared.');
+            weav3rResults.forEach((result, itemId) => {
+                cacheKeys.push(getSharedMarketplaceCacheKey('weav3r_item', itemId));
+            });
+            preferredPricelists.forEach((result, traderId) => {
+                cacheKeys.push(getSharedMarketplaceCacheKey('weav3r_pricelist', traderId));
+            });
+            cacheKeys.push(getSharedMarketplaceCacheKey('tornexchange'));
+        }
+        [...new Set(cacheKeys)].forEach((key) => removeSharedMarketplaceCache(key));
+        weav3rResults.clear();
+        preferredPricelists.clear();
+        teBulkState = { status: 'idle', data: null, timestamp: 0, error: '' };
+        invalidateCurrentAnalysis();
+        return cacheKeys.length;
+    }
+
+    function sanitizeDiagnosticText(value) {
+        return String(value ?? '')
+            .replace(/https?:\/\/\S+/gi, '[url removed]')
+            .replace(/((?:key|token)=)[^&\s]+/gi, '$1[redacted]')
+            .replace(/\b[A-Za-z0-9]{16}\b/g, '[redacted]');
+    }
+
+    function getRelativeAgeSeconds(timestamp) {
+        const age = Date.now() - Number(timestamp);
+        return Number.isFinite(age) && age >= 0 ? Math.floor(age / 1000) : null;
+    }
+
+    function buildMarketplaceDiagnostics() {
+        const config = getConfig();
+        const itemIds = getSelectedItemIds();
+        const selectedItemDetails = new Map();
+        selectedItems.forEach((item) => {
+            const existing = selectedItemDetails.get(item.id) ?? { id: item.id, name: item.name, quantity: 0 };
+            existing.quantity += item.sellQty;
+            selectedItemDetails.set(item.id, existing);
+        });
+        let requestTimes = [];
+        try {
+            const stored = JSON.parse(localStorage.getItem(WEAV3R_REQUEST_STORAGE_KEY) ?? '[]');
+            if (Array.isArray(stored)) {
+                const now = Date.now();
+                requestTimes = stored.filter((timestamp) => Number.isSafeInteger(timestamp) && now - timestamp < WEAV3R_REQUEST_WINDOW_MS);
+            }
+        } catch {
+            requestTimes = [];
+        }
+
+        return {
+            createdAt: new Date().toISOString(),
+            selection: [...selectedItemDetails.values()],
+            sources: {
+                tornExchangeEnabled: config.teEnabled,
+                preferredTraderCount: config.preferredTraderIds.length
+            },
+            items: itemIds.map((itemId) => {
+                const result = weav3rResults.get(itemId);
+                const previous = getLastSuccessfulResult(result);
+                return {
+                    id: itemId,
+                    status: result?.status ?? 'missing',
+                    receivedAgeSeconds: getRelativeAgeSeconds(previous?.timestamp),
+                    providerAgeSeconds:
+                        previous?.generatedAt > 0 ? getRelativeAgeSeconds(previous.generatedAt * 1000) : null,
+                    traderCount: Array.isArray(previous?.traders) ? previous.traders.length : 0,
+                    error: sanitizeDiagnosticText(result?.error)
+                };
+            }),
+            preferredPricelists: config.preferredTraderIds.map((traderId) => {
+                const result = preferredPricelists.get(traderId);
+                const previous = getLastSuccessfulResult(result);
+                return {
+                    traderId,
+                    status: result?.status ?? 'missing',
+                    receivedAgeSeconds: getRelativeAgeSeconds(previous?.timestamp),
+                    itemCount: previous?.prices instanceof Map ? previous.prices.size : 0,
+                    error: sanitizeDiagnosticText(result?.error)
+                };
+            }),
+            tornExchange: {
+                status: config.teEnabled ? teBulkState.status : 'disabled',
+                receivedAgeSeconds: getRelativeAgeSeconds(getLastSuccessfulResult(teBulkState)?.timestamp),
+                error: sanitizeDiagnosticText(teBulkState.error)
+            },
+            weav3rRequestsInRollingMinute: requestTimes.length,
+            requestsInFlight: marketplaceRequestsInFlight.size
+        };
+    }
+
+    async function copyMarketplaceDiagnostics() {
+        if (!navigator.clipboard?.writeText) {
+            throw new Error('Clipboard access is unavailable in this browser.');
+        }
+        await navigator.clipboard.writeText(JSON.stringify(buildMarketplaceDiagnostics(), null, 2));
+    }
+
+    function clearFailedMarketplaceResults(itemIds) {
+        itemIds.forEach((itemId) => {
+            const result = weav3rResults.get(itemId);
+            if (!result || !isFreshMarketplaceResult(result)) {
+                removeSharedMarketplaceCache(getSharedMarketplaceCacheKey('weav3r_item', itemId));
+            }
+        });
+    }
+
+    async function retryFailedSelectedItems() {
+        const selectedIds = getSelectedItemIds();
+        const failedIds = selectedIds.filter((itemId) => !isFreshMarketplaceResult(weav3rResults.get(itemId)));
+        if (selectedIds.length === 0) {
+            reportStatus('Select at least one inventory item before retrying marketplace data.');
+            return;
+        }
+        let config;
+        try {
+            config = getConfig();
+        } catch (error) {
+            reportStatus(`Could not read settings for the retry: ${error.message}`);
+            return;
+        }
+        const failedPreferred = config.preferredTraderIds.filter(
+            (traderId) => !isFreshMarketplaceResult(preferredPricelists.get(traderId))
+        );
+        const failedTornExchange =
+            config.teEnabled && Boolean(config.teApiKey) && !isFreshMarketplaceResult(teBulkState, TE_BULK_CACHE_TTL_MS);
+        if (failedIds.length === 0 && failedPreferred.length === 0 && !failedTornExchange) {
+            reportStatus('No failed or expired selected data needs a retry. Run Find Best Buyers to reuse fresh results.');
+            return;
+        }
+        clearFailedMarketplaceResults(failedIds);
+        await runBuyerAnalysis();
+    }
+
+    async function refreshSelectedMarketplaceItems() {
+        if (getSelectedItemIds().length === 0) {
+            reportStatus('Select at least one inventory item before refreshing its marketplace data.');
+            return;
+        }
+        const count = clearSelectedMarketplaceCache();
+        reportStatus(`Cleared ${count} selected item cache(s). Refreshing marketplace data now.`);
+        await runBuyerAnalysis();
+    }
+
     async function withMarketplaceLookupLock(requestId, action) {
         if (!navigator.locks?.request) return action();
         return navigator.locks.request(`${SHARED_MARKETPLACE_CACHE_PREFIX}lookup_${requestId}`, action);
@@ -1225,6 +1400,30 @@
                 font-size: 10px !important;
                 line-height: 1.4 !important;
             }
+            .tc-st-advanced-tools {
+                display: grid !important;
+                grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)) !important;
+                gap: 8px !important;
+                margin-top: 8px !important;
+            }
+            .tc-st-advanced-tool {
+                padding: 8px !important;
+                border: 1px solid #333333 !important;
+                border-radius: 3px !important;
+                background: #1d1d1d !important;
+            }
+            .tc-st-advanced-tool p {
+                margin: 5px 0 0 !important;
+                color: #999999 !important;
+                font-size: 10px !important;
+                line-height: 1.4 !important;
+            }
+            .tc-st-diagnostics-note {
+                margin: 8px 0 0 !important;
+                color: #999999 !important;
+                font-size: 10px !important;
+                line-height: 1.4 !important;
+            }
             .tc-st-btn {
                 background: #333333 !important;
                 border: 1px solid #444444 !important;
@@ -1416,10 +1615,6 @@
             }
             .items-wrap.thumbnails .tc-item-row-ctrl {
                 display: none !important;
-            }
-            .tc-item-lookup-status {
-                min-width: 0 !important;
-                overflow-wrap: anywhere !important;
             }
             .tc-st-visually-hidden {
                 position: absolute !important;
@@ -1863,6 +2058,34 @@
                 </div>
             </details>
 
+            <details class="tc-st-optional-controls" id="tc-st-advanced-options">
+                <summary>Advanced tools &amp; diagnostics</summary>
+                <p class="tc-st-optional-help">Use these only for troubleshooting. Normal searches already reuse fresh data and refresh missing or expired selected items.</p>
+                <div class="tc-st-advanced-tools">
+                    <div class="tc-st-advanced-tool">
+                        <button type="button" class="tc-st-btn" id="tc-st-btn-retry-failed">Retry failed selected items</button>
+                        <p>Retries selected items whose latest lookup failed or expired. Fresh results are left alone.</p>
+                    </div>
+                    <div class="tc-st-advanced-tool">
+                        <button type="button" class="tc-st-btn" id="tc-st-btn-refresh-selected">Refresh selected items now</button>
+                        <p>Clears only selected item offers, then starts Find Best Buyers again. The provider may still return unchanged data.</p>
+                    </div>
+                    <div class="tc-st-advanced-tool">
+                        <button type="button" class="tc-st-btn" id="tc-st-btn-clear-selected-cache">Clear selected item cache</button>
+                        <p>Removes selected item offers without making a request. The next Find Best Buyers action reloads them.</p>
+                    </div>
+                    <div class="tc-st-advanced-tool">
+                        <button type="button" class="tc-st-btn" id="tc-st-btn-clear-all-cache">Clear all marketplace cache</button>
+                        <p>Clears saved item, pricelist, and TornExchange results. API keys, settings, and rate-limit history are preserved.</p>
+                    </div>
+                    <div class="tc-st-advanced-tool">
+                        <button type="button" class="tc-st-btn" id="tc-st-btn-copy-diagnostics">Copy diagnostics</button>
+                        <p>Copies cache age, provider status, and request counts. API keys, tokens, and request URLs are omitted.</p>
+                    </div>
+                </div>
+                <p class="tc-st-diagnostics-note">Diagnostics stay on your device until you copy and share them. Review the copied text before sending it to support.</p>
+            </details>
+
             <div id="tc-st-results-container">
                 <div id="tc-st-results-status" role="status" aria-live="polite" aria-atomic="true" style="font-size:12px; margin-bottom:8px; color:#79abdd; font-weight:bold;"></div>
                 <div id="tc-st-results-guidance" role="status" aria-live="polite" hidden></div>
@@ -2038,6 +2261,31 @@
 
         panel.querySelector('#tc-st-btn-run').addEventListener('click', handleBuyerAnalysisAction);
         panel.querySelector('#tc-st-btn-te-load').addEventListener('click', loadTornExchangeListingsFromButton);
+
+        panel.querySelector('#tc-st-btn-retry-failed').addEventListener('click', retryFailedSelectedItems);
+        panel.querySelector('#tc-st-btn-refresh-selected').addEventListener('click', refreshSelectedMarketplaceItems);
+        panel.querySelector('#tc-st-btn-clear-selected-cache').addEventListener('click', () => {
+            const count = clearSelectedMarketplaceCache();
+            reportStatus(
+                count > 0
+                    ? `Cleared ${count} selected item cache(s). No request was made. Run Find Best Buyers to reload them.`
+                    : 'Select at least one inventory item before clearing its marketplace cache.'
+            );
+        });
+        panel.querySelector('#tc-st-btn-clear-all-cache').addEventListener('click', () => {
+            const count = clearAllMarketplaceCache();
+            reportStatus(
+                `Cleared ${count} marketplace cache entr${count === 1 ? 'y' : 'ies'}. No request was made; settings and rate-limit history are unchanged.`
+            );
+        });
+        panel.querySelector('#tc-st-btn-copy-diagnostics').addEventListener('click', async () => {
+            try {
+                await copyMarketplaceDiagnostics();
+                reportStatus('Diagnostics copied. Review the text before sharing it.');
+            } catch (error) {
+                reportStatus(`Could not copy diagnostics: ${error.message}`);
+            }
+        });
     }
 
     function selectAllVisibleItems() {
@@ -2172,17 +2420,7 @@
             maxButton.textContent = 'MAX';
             maxButton.setAttribute('aria-label', `Set quantity to maximum for ${itemName}`);
 
-            const lookupButton = document.createElement('button');
-            lookupButton.type = 'button';
-            lookupButton.textContent = 'Load Weav3r';
-            lookupButton.setAttribute('aria-label', `Load Weav3r offers for ${itemName}`);
-
-            const lookupStatus = document.createElement('span');
-            lookupStatus.className = 'tc-item-lookup-status';
-            lookupStatus.setAttribute('role', 'status');
-            lookupStatus.setAttribute('aria-live', 'polite');
-
-            ctrl.append(checkboxLabel, checkbox, quantityLabel, quantityInput, maxButton, lookupButton, lookupStatus);
+            ctrl.append(checkboxLabel, checkbox, quantityLabel, quantityInput, maxButton);
             const controls = { control: ctrl, checkbox, quantityInput, quantity, selectionKey, itemId };
             inventoryRowControls.set(row, controls);
             ctrl.addEventListener('click', (e) => e.stopPropagation());
@@ -2237,25 +2475,22 @@
                 injectRowControls();
             });
 
-            lookupButton.addEventListener('click', async (event) => {
-                event.stopPropagation();
-                await loadWeav3rForItem(itemId, itemName, lookupButton, lookupStatus);
-            });
         });
     }
 
     async function loadWeav3rForItem(itemId, itemName, button, statusElement) {
-        if (button.disabled) return;
+        if (button.disabled) return false;
         if (analysisRunning) {
             reportStatus('Wait for the current buyer search to finish before starting another marketplace lookup.');
-            return;
+            return false;
         }
 
         const requestId = `weav3r:${itemId}`;
-        if (marketplaceRequestsInFlight.has(requestId)) return;
+        if (marketplaceRequestsInFlight.has(requestId)) return false;
         button.disabled = true;
         marketplaceRequestsInFlight.add(requestId);
         invalidateCurrentAnalysis();
+        let succeeded = false;
 
         try {
             await withMarketplaceLookupLock(requestId, async () => {
@@ -2275,6 +2510,7 @@
                 statusElement.textContent =
                     traders.length > 0 ? `${traders.length} Weav3r offer(s) loaded.` : 'Weav3r returned no offers for this item.';
                 reportStatus(`Weav3r lookup completed for ${itemName}.`);
+                succeeded = true;
             });
         } catch (error) {
             const previous = getLastSuccessfulResult(weav3rResults.get(itemId));
@@ -2286,6 +2522,7 @@
             marketplaceRequestsInFlight.delete(requestId);
             button.disabled = false;
         }
+        return succeeded;
     }
 
     async function loadTornExchangeListingsFromButton() {
@@ -3101,6 +3338,26 @@
                 cardsDeck,
                 `${item.name}: Weav3r received ${age}; provider generated ${providerAge}. ${[...data.errors, ...data.notes].join(' ')}`
             );
+            if (!isUsableMarketplaceResult(weav3rResults.get(item.id))) {
+                const retryRow = document.createElement('div');
+                retryRow.style.cssText = 'display:flex; flex-wrap:wrap; align-items:center; gap:6px; margin:4px 0 8px;';
+                const explanation = document.createElement('span');
+                explanation.textContent = `This item has no usable Weav3r result. Retry only this item, or adjust the filters if its offer data is available.`;
+                const retryButton = document.createElement('button');
+                retryButton.type = 'button';
+                retryButton.className = 'tc-st-btn';
+                retryButton.textContent = 'Retry this item';
+                const retryStatus = document.createElement('span');
+                retryStatus.setAttribute('role', 'status');
+                retryStatus.style.cssText = 'color:#aaa; font-size:10px;';
+                retryButton.addEventListener('click', async () => {
+                    removeSharedMarketplaceCache(getSharedMarketplaceCacheKey('weav3r_item', item.id));
+                    const loaded = await loadWeav3rForItem(item.id, item.name, retryButton, retryStatus);
+                    if (loaded) await runBuyerAnalysis();
+                });
+                retryRow.append(explanation, retryButton, retryStatus);
+                cardsDeck.appendChild(retryRow);
+            }
             if (data.teReceivedAt) {
                 appendAnalysisMessage(
                     cardsDeck,

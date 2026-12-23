@@ -366,6 +366,60 @@ test('marketplace details show retry controls only for unusable item results', (
     );
 });
 
+test('a contextual item retry sends one marketplace request and reanalyzes loaded data', async () => {
+    const elements = {
+        'tc-st-btn-run': makeElement(),
+        'tc-st-results-container': makeElement(),
+        'tc-st-results-status': makeElement(),
+        'tc-st-cards-deck': makeElement()
+    };
+    const { api, context } = createHarness(
+        {
+            tc_smart_trader_tc_active_only: 'false',
+            tc_smart_trader_tc_te_enabled: 'true',
+            tc_smart_trader_tc_te_api_key: JSON.stringify('te-key')
+        },
+        elements
+    );
+    const item = { id: 42, name: 'Failed item', sellQty: 1 };
+    api.selectedItems.set(42, item);
+    api.weav3rResults.set(42, { status: 'error', error: 'HTTP 503' });
+    const requests = [];
+    context.GM_xmlhttpRequest = (options) => {
+        requests.push(options.url);
+        options.onload({
+            status: 200,
+            responseText: JSON.stringify({
+                item_id: 42,
+                generated_at: Math.floor(Date.now() / 1000),
+                traders: []
+            })
+        });
+    };
+    const container = makeElement();
+    api.renderMarketplaceEvidence(
+        [item],
+        {
+            42: {
+                errors: ['Weav3r: HTTP 503'],
+                notes: [],
+                staleOffers: []
+            }
+        },
+        container
+    );
+    const retryRow = container.children[0].children.find((child) =>
+        child.children.some((entry) => entry.textContent === 'Retry this item')
+    );
+    const retryButton = retryRow.children.find((entry) => entry.textContent === 'Retry this item');
+
+    await retryButton.listeners.click();
+
+    assert.equal(requests.length, 1);
+    assert.match(requests[0], /weav3r\.dev\/api\/marketplace\/42\/traders/);
+    assert.doesNotMatch(requests[0], /tornexchange/);
+});
+
 class FakeEvent {
     constructor(type, init = {}) {
         this.type = type;

@@ -3353,7 +3353,7 @@
                 retryButton.addEventListener('click', async () => {
                     removeSharedMarketplaceCache(getSharedMarketplaceCacheKey('weav3r_item', item.id));
                     const loaded = await loadWeav3rForItem(item.id, item.name, retryButton, retryStatus);
-                    if (loaded) await runBuyerAnalysis();
+                    if (loaded) await runBuyerAnalysis({ skipMarketplaceAcquisition: true });
                 });
                 retryRow.append(explanation, retryButton, retryStatus);
                 cardsDeck.appendChild(retryRow);
@@ -3615,7 +3615,7 @@
         reportStatus('Buyer search cancelled. Active Torn API status checks were stopped.');
     }
 
-    async function runBuyerAnalysis() {
+    async function runBuyerAnalysis({ skipMarketplaceAcquisition = false } = {}) {
         const runButton = document.getElementById('tc-st-btn-run');
         const itemsById = new Map();
         selectedItems.forEach((item) => {
@@ -3665,7 +3665,9 @@
         let expiryDeadline = Infinity;
 
         try {
-            const acquisition = await acquireMarketplaceDataForAnalysis(items, config, statusEl);
+            const acquisition = skipMarketplaceAcquisition
+                ? { message: 'Reanalyzed already loaded marketplace data after the item retry', cancelled: false }
+                : await acquireMarketplaceDataForAnalysis(items, config, statusEl);
             if (currentGeneration !== analysisGeneration) return;
 
             expiryDeadline = Math.min(
